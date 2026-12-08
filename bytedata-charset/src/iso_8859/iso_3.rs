@@ -3,6 +3,14 @@ use crate::ascii7_compat::AsciiCompatible;
 /// The ISO-8859-3 charset.
 const ISO_8859_3_CHARSET: [char; 128] = {
     let mut charset = super::ISO_8859_1_CHARSET;
+    // bytes that are not used by ISO-8859-3
+    charset[0xA5 & 0x7F] = '\0';
+    charset[0xAE & 0x7F] = '\0';
+    charset[0xBE & 0x7F] = '\0';
+    charset[0xC3 & 0x7F] = '\0';
+    charset[0xD0 & 0x7F] = '\0';
+    charset[0xE3 & 0x7F] = '\0';
+    charset[0xF0 & 0x7F] = '\0';
 
     charset[0xA1 & 0x7F] = '\u{0126}';
     charset[0xA2 & 0x7F] = '\u{02D8}';
@@ -47,7 +55,7 @@ pub static ISO_8859_3: Iso8859_3 = Iso8859_3::new();
 
 /// A mapper from bytes over 128 to the corresponding unicode character.
 #[cfg_attr(docsrs, doc(cfg(feature = "iso-8859-3")))]
-const ENCODER: AsciiCompatible = AsciiCompatible::new(
+static ENCODER: AsciiCompatible = AsciiCompatible::new(
     <Iso8859_3 as crate::Charset>::CHARSET_NAME,
     &ISO_8859_3_CHARSET,
 );
@@ -151,6 +159,26 @@ impl crate::CharsetDecoding for Iso8859_3 {
     fn decode(&self, bytes: &[u8]) -> crate::DecodeResult {
         Self::decode(self, bytes)
     }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        ENCODER.decode_into(bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        crate::CharsetDecoding::decode_into_string(&ENCODER, bytes, chars)
+    }
 }
 
 #[cfg_attr(docsrs, doc(cfg(feature = "iso-8859-3")))]
@@ -158,5 +186,35 @@ impl crate::CharsetEncoding for Iso8859_3 {
     #[inline]
     fn encode(&self, chars: &str) -> crate::EncodeResult {
         Self::encode(self, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        ENCODER.encode_into(chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_vec(&ENCODER, chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_bytes(&ENCODER, chars, bytes)
     }
 }

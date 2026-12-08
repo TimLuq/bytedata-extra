@@ -1,10 +1,6 @@
 //! A library for working with charsets to transform bytes to
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![cfg_attr(
-    all(feature = "avx512f", feature = "nightly"),
-    feature(avx512_target_feature, stdarch_x86_avx512)
-)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::missing_docs_in_private_items)]
@@ -74,7 +70,6 @@
     clippy::string_add,
     clippy::string_lit_chars_any,
     clippy::string_slice,
-    clippy::string_to_string,
     clippy::tests_outside_test_module,
     clippy::todo,
     clippy::try_err,
@@ -94,7 +89,7 @@
     missing_abi,
     missing_docs,
     missing_copy_implementations,
-    missing_crate_level_docs,
+    rustdoc::missing_crate_level_docs,
     missing_debug_implementations,
     missing_unsafe_on_extern
 )]
@@ -122,24 +117,33 @@ extern crate alloc;
 
 mod traits;
 
+#[cfg(feature = "alloc")]
+mod out_buf;
+
 mod detect;
 mod endian;
 mod result;
 
 mod ascii7;
+mod simd;
 mod utf16;
 mod utf8;
 
-pub use ascii7::{Ascii7Encoding, ASCII7};
+pub use ascii7::{ASCII7, Ascii7Encoding};
 pub use detect::*;
 pub use traits::*;
-pub use utf16::*;
 pub use utf8::*;
+pub use utf16::*;
 
 #[cfg(feature = "utf-32")]
 mod utf32;
 #[cfg(feature = "utf-32")]
 pub use utf32::*;
+
+#[cfg(feature = "replacement")]
+mod replacement;
+#[cfg(feature = "replacement")]
+pub use replacement::*;
 
 #[cfg(feature = "ascii7-compat")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ascii7-compat")))]
@@ -160,6 +164,16 @@ pub mod multi_byte;
 pub mod single_byte;
 
 mod decode_stream;
+
+#[cfg(feature = "web")]
+mod web;
+#[cfg(feature = "web")]
+pub use web::*;
+
+#[cfg(all(test, feature = "alloc"))]
+mod charset_tests;
+#[cfg(test)]
+mod whatwg_tests;
 pub use decode_stream::*;
 
 pub use endian::CharsetEndian;

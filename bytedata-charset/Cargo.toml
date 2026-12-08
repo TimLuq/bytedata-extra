@@ -1,6 +1,6 @@
 [package]
 name = "bytedata-charset"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,7 +13,8 @@ keywords = ["encoding", "decoding", "unicode", "character-set", "charset", "byte
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-bytedata = { git = "https://github.com/TimLuq/bytedata.git", version = "0.1.15", default-features = false, features = ["chunk", "queue"] }
+bytedata = { workspace = true, features = ["chunk", "queue"] }
+bytes_1 = { workspace = true, optional = true }
 
 [features]
 default = [
@@ -28,13 +29,15 @@ default = [
     "web",
 ]
 
-std = ["alloc"]
+std = ["alloc", "bytes_1?/std"]
 alloc = ["bytedata/alloc"]
+## Adds `CharsetEncoding::encode_into_bytes` for encoding into a `bytes::BytesMut` (`bytes` 1.x).
+bytes_1 = ["alloc", "dep:bytes_1", "bytedata/bytes_1"]
 
 ascii7-compat = []
 
 single-byte = []
-ibm866 = ["single-byte"]
+ibm866 = ["single-byte", "ascii7-compat"]
 koi8-r = ["single-byte", "ascii7-compat"]
 koi8-u = ["single-byte", "ascii7-compat"]
 macintosh = ["single-byte", "ascii7-compat"]
@@ -50,6 +53,8 @@ iso-8859-5 = ["iso-8859"]
 iso-8859-6 = ["iso-8859"]
 iso-8859-7 = ["iso-8859"]
 iso-8859-8 = ["iso-8859"]
+## The logical order variant of ISO-8859-8, which shares its table.
+iso-8859-8-i = ["iso-8859-8"]
 iso-8859-9 = ["iso-8859"]
 iso-8859-10 = ["iso-8859"]
 iso-8859-11 = ["iso-8859"]
@@ -57,12 +62,18 @@ iso-8859-13 = ["iso-8859"]
 iso-8859-14 = ["iso-8859"]
 iso-8859-15 = ["iso-8859"]
 iso-8859-16 = ["iso-8859"]
-iso-8859-all = ["iso-8859-1", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5", "iso-8859-6", "iso-8859-7", "iso-8859-8", "iso-8859-9", "iso-8859-10", "iso-8859-11", "iso-8859-13", "iso-8859-14", "iso-8859-15", "iso-8859-16"]
+iso-8859-all = ["iso-8859-1", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5", "iso-8859-6", "iso-8859-7", "iso-8859-8", "iso-8859-8-i", "iso-8859-9", "iso-8859-10", "iso-8859-11", "iso-8859-13", "iso-8859-14", "iso-8859-15", "iso-8859-16"]
 
 multi-byte = []
 gbk = ["multi-byte", "gb18030"]
 gb18030 = ["multi-byte"]
 big5 = ["multi-byte"]
+## EUC-KR, the legacy encoding for Korean.
+euc-kr = ["multi-byte"]
+## Shift_JIS, a legacy encoding for Japanese.
+shift_jis = ["multi-byte"]
+## EUC-JP, a legacy encoding for Japanese.
+euc-jp = ["multi-byte"]
 java = ["multi-byte", "utf-16"]
 
 ### Placeholder as UTF-8 is always available
@@ -71,6 +82,8 @@ utf-8 = []
 utf-16 = []
 ### Enabes UTF-32 encoding and decoding
 utf-32 = []
+## The WHATWG replacement encoding, which decodes any input into a single error.
+replacement = []
 
 windows = ["ascii7-compat"]
 windows-874 = ["windows", "iso-8859-11"]
@@ -95,7 +108,7 @@ web = [
     "iso-8859-6",
     "iso-8859-7",
     "iso-8859-8",
-    #"iso-8859-8-i",
+    "iso-8859-8-i",
     "iso-8859-10",
     "iso-8859-13",
     "iso-8859-14",
@@ -119,16 +132,16 @@ web = [
     "gbk",
     "gb18030",
     "big5",
-    #"euc-jp",
+    "euc-jp",
     #"iso-2022-jp",
-    #"shift_jis",
-    #"euc-kr",
-    #"replacement",
+    "shift_jis",
+    "euc-kr",
+    "replacement",
     "x-user-defined",
 ]
 
-avx = []
-avx512f = []
+avx = ["std"]
+avx512f = ["avx"]
 avx512bw = ["avx512f"]
 avx512 = ["avx512f", "avx512bw"]
 

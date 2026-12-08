@@ -12,11 +12,15 @@ members = [
     #"bytedata-xml-core",
 ]
 
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
-edition = "2021"
-rust-version = "1.82"
+edition = "2024"
+rust-version = "1.91"
 license = "MIT OR LGPL-3.0-or-later"
 repository = "https://github.com/TimLuq/bytedata-extra/"
 authors = ["TimLuq"]
+
+[workspace.dependencies]
+bytedata = { git = "https://github.com/TimLuq/bytedata.git", version = "0.1.23", default-features = false }
+bytes_1 = { package = "bytes", version = "^1.12.2", default-features = false }

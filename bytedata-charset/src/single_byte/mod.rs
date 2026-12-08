@@ -1,3 +1,5 @@
+//! Single-byte charsets that are not ISO-8859 or Windows code pages.
+
 #[expect(clippy::module_inception)]
 mod single_byte;
 pub use single_byte::*;

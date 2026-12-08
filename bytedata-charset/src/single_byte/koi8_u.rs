@@ -52,7 +52,7 @@ const KOI8_U_CHARSET: [char; 128] = {
     charset[0xab & 0x7F] = '\u{255A}';
     charset[0xac & 0x7F] = '\u{255B}';
     charset[0xad & 0x7F] = '\u{0491}';
-    charset[0xae & 0x7F] = '\u{255D}';
+    charset[0xae & 0x7F] = '\u{045E}';
     charset[0xaf & 0x7F] = '\u{255E}';
 
     charset[0xb0 & 0x7F] = '\u{255F}';
@@ -69,7 +69,7 @@ const KOI8_U_CHARSET: [char; 128] = {
     charset[0xbb & 0x7F] = '\u{2569}';
     charset[0xbc & 0x7F] = '\u{256A}';
     charset[0xbd & 0x7F] = '\u{0490}';
-    charset[0xbe & 0x7F] = '\u{256C}';
+    charset[0xbe & 0x7F] = '\u{040E}';
     charset[0xbf & 0x7F] = '\u{00A9}';
 
     charset[0xc0 & 0x7F] = '\u{044E}';
@@ -146,20 +146,24 @@ const KOI8_U_CHARSET: [char; 128] = {
 /// An encoding for KOI8-U.
 #[doc(alias = "cp21866")]
 #[doc(alias = "cp1168")]
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 pub static KOI8_U: Koi8U = Koi8U::new();
 
 /// A mapper from bytes over 128 to the corresponding unicode character.
-const ENCODER: AsciiCompatible =
+static ENCODER: AsciiCompatible =
     AsciiCompatible::new(<Koi8U as crate::Charset>::CHARSET_NAME, &KOI8_U_CHARSET);
 
 /// An encoding for KOI8-U.
 /// If possible use [`UTF-8`] instead.
 ///
+/// This is KOI8-U as defined by the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/#koi8-u),
+/// which also covers KOI8-RU: the bytes `AE` and `BE` decode to `ў` and `Ў`,
+/// where [RFC 2319](https://www.rfc-editor.org/rfc/rfc2319) has the box drawing characters `╝` and `╬`.
+///
 /// [`UTF-8`]: crate::Utf8Encoding
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs)]
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 pub struct Koi8U;
 
 impl Koi8U {
@@ -206,7 +210,7 @@ impl Koi8U {
     }
 }
 
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 impl core::default::Default for Koi8U {
     #[inline]
     fn default() -> Self {
@@ -214,9 +218,9 @@ impl core::default::Default for Koi8U {
     }
 }
 
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 impl crate::Charset for Koi8U {
-    const CHARSET_NAME: &'static str = "koi8-r";
+    const CHARSET_NAME: &'static str = "koi8-u";
 
     #[inline]
     fn size_hint(&self) -> (u16, u16) {
@@ -240,18 +244,68 @@ impl crate::Charset for Koi8U {
     }
 }
 
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 impl crate::CharsetDecoding for Koi8U {
     #[inline]
     fn decode(&self, bytes: &[u8]) -> crate::DecodeResult {
         Self::decode(self, bytes)
     }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        ENCODER.decode_into(bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        crate::CharsetDecoding::decode_into_string(&ENCODER, bytes, chars)
+    }
 }
 
-#[cfg_attr(docsrs, doc(cfg(feature = "koi8-r")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "koi8-u")))]
 impl crate::CharsetEncoding for Koi8U {
     #[inline]
     fn encode(&self, chars: &str) -> crate::EncodeResult {
         Self::encode(self, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        ENCODER.encode_into(chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_vec(&ENCODER, chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_bytes(&ENCODER, chars, bytes)
     }
 }

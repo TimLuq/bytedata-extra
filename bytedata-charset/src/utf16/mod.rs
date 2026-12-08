@@ -76,7 +76,7 @@ impl Utf16Encoding {
     }
 
     /// Decode a UTF-16 sequence into a `bytedata::SharedStrBuilder`.
-    /// The `Decoded` result variant contains the number of bytes consumed.
+    /// The `Decoded` result variant contains the number of code units consumed.
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
     #[inline]
@@ -87,43 +87,75 @@ impl Utf16Encoding {
         if seq.is_empty() {
             return crate::result::ExhaustiveDecodeResult::Decoded(0);
         }
-        Self::decode_native_into_inner(seq, chars)
-    }
-
-    #[cfg(feature = "alloc")]
-    fn decode_native_into_inner(
-        mut seq: &[u16],
-        chars: &mut bytedata::SharedStrBuilder,
-    ) -> crate::result::ExhaustiveDecodeResult<usize> {
-        let mut consumed = 0;
-        while !seq.is_empty() {
-            let res = Self::decode_native_inner_16(seq);
-            match res {
-                DecodeResult::Char(ch, len) => {
-                    let len = len as usize >> 1_i32;
-                    chars.push(ch);
-                    consumed += len;
-                    // SAFETY: the length is returned from the decode function
-                    seq = unsafe { seq.get_unchecked(len..) };
-                }
-                _ if consumed != 0 => {
-                    return crate::result::ExhaustiveDecodeResult::Decoded(consumed);
-                }
-                DecodeResult::InvalidChar(base, len) => {
-                    return crate::result::ExhaustiveDecodeResult::InvalidChar(base, len >> 1);
-                }
-                DecodeResult::Incomplete => {
-                    return crate::result::ExhaustiveDecodeResult::Incomplete;
-                }
-                DecodeResult::Empty => {
-                    return crate::result::ExhaustiveDecodeResult::Empty;
-                }
-                DecodeResult::Utf8(_len) => {
-                    unreachable!("UTF-8 is not supported in this function");
-                }
+        // SAFETY: a `u16` slice is readable as a byte slice of twice the length.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(seq.as_ptr().cast::<u8>(), seq.len() << 1_u8) };
+        match Self::UTF16_NATIVE.decode_bytes_into(bytes, chars) {
+            crate::result::ExhaustiveDecodeResult::Decoded((consumed, _)) => {
+                crate::result::ExhaustiveDecodeResult::Decoded(consumed as usize >> 1_u8)
+            }
+            crate::result::ExhaustiveDecodeResult::InvalidChar(base, len) => {
+                crate::result::ExhaustiveDecodeResult::InvalidChar(base, len >> 1_u8)
+            }
+            crate::result::ExhaustiveDecodeResult::Incomplete => {
+                crate::result::ExhaustiveDecodeResult::Incomplete
+            }
+            crate::result::ExhaustiveDecodeResult::Empty => {
+                crate::result::ExhaustiveDecodeResult::Empty
             }
         }
-        crate::result::ExhaustiveDecodeResult::Decoded(consumed)
+    }
+
+    /// Decode as much as possible of a UTF-16 byte sequence into `chars`.
+    ///
+    /// See [`CharsetDecoding::decode_into`] for the result.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    #[inline]
+    pub fn decode_bytes_into(
+        self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::result::ExhaustiveDecodeResult<(u32, u32)> {
+        self.decode_bytes_out(bytes, chars)
+    }
+
+    /// [`Utf16Encoding::decode_bytes_into`] for any output buffer.
+    #[cfg(feature = "alloc")]
+    fn decode_bytes_out<O: crate::out_buf::StrOut + ?Sized>(
+        self,
+        bytes: &[u8],
+        chars: &mut O,
+    ) -> crate::result::ExhaustiveDecodeResult<(u32, u32)> {
+        if bytes.is_empty() {
+            return crate::result::ExhaustiveDecodeResult::Empty;
+        }
+        let big_endian = matches!(self.0, CharsetEndian::Big);
+        // every code unit becomes at most 3 bytes of UTF-8, and the scalar code needs 4 bytes of room
+        chars.reserve((bytes.len() >> 1_u8).saturating_mul(3).saturating_add(4));
+        // SAFETY: `utf16_to_utf8` only writes complete UTF-8 encoded characters,
+        // initializes every byte it reports as written and never reads from `out`.
+        let (consumed, written) = unsafe {
+            chars.apply_unfilled_uninit(|out| {
+                let result = crate::simd::utf16_to_utf8(bytes, big_endian, out);
+                (result, result.1)
+            })
+        };
+        if consumed == 0 {
+            return match self.decode(bytes) {
+                DecodeResult::InvalidChar(base, len) => {
+                    crate::result::ExhaustiveDecodeResult::InvalidChar(base, len)
+                }
+                DecodeResult::Incomplete => crate::result::ExhaustiveDecodeResult::Incomplete,
+                // only reachable when the builder is at its size limit
+                DecodeResult::Char(..)
+                | DecodeResult::MultiChar(..)
+                | DecodeResult::Utf8(_)
+                | DecodeResult::Empty => crate::result::ExhaustiveDecodeResult::Empty,
+            };
+        }
+        #[expect(clippy::cast_possible_truncation)]
+        crate::result::ExhaustiveDecodeResult::Decoded((consumed as u32, written as u32))
     }
 
     /// Decode a UTF-16 byte sequence. This function assumes that the input is at least 2 bytes long.
@@ -141,7 +173,7 @@ impl Utf16Encoding {
         };
         if base < 0xD800 || base >= 0xE000 {
             // SAFETY: base is a valid char code point, transmuting to char is safe
-            return DecodeResult::Char(unsafe { ::core::mem::transmute::<u32, char>(base) }, 2);
+            return DecodeResult::Char(unsafe { char::from_u32_unchecked(base) }, 2);
         }
         if base >= 0xDC00 {
             return DecodeResult::InvalidChar(base, 2);
@@ -181,6 +213,13 @@ impl Utf16Encoding {
     }
 
     /// Convert a Latin-1 byte sequence to a UTF-16 slice.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", feature = "avx")),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "only const without the runtime detected AVX2 implementation"
+        )
+    )]
     #[inline]
     pub fn from_latin1(latin1: &[u8], utf16: &mut [u16]) -> usize {
         let len = min_usize(latin1.len(), utf16.len());
@@ -201,6 +240,13 @@ impl Utf16Encoding {
     }
 
     /// Convert a Latin-1 byte sequence to a UTF-16 slice.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", feature = "avx")),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "only const without the runtime detected AVX2 implementation"
+        )
+    )]
     #[inline]
     pub fn from_latin1_uninit<'t>(
         latin1: &[u8],
@@ -235,7 +281,7 @@ impl Utf16Encoding {
         let base = unsafe { bytes.read() } as u32;
         if base < 0xD800 || base >= 0xE000 {
             // SAFETY: base is a valid char code point, transmuting to char is safe
-            return DecodeResult::Char(unsafe { ::core::mem::transmute::<u32, char>(base) }, 2);
+            return DecodeResult::Char(unsafe { char::from_u32_unchecked(base) }, 2);
         }
         if base >= 0xDC00 {
             return DecodeResult::InvalidChar(base, 2);
@@ -273,49 +319,65 @@ impl Utf16Encoding {
     /// Returns the number of utf-8 bytes consumed.
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-    #[allow(clippy::allow_attributes)]
-    #[allow(clippy::missing_inline_in_public_items)]
+    #[inline]
     pub fn encode_into(
         self,
         chars: &str,
         bytes: &mut bytedata::SharedBytesBuilder,
     ) -> crate::ExhaustiveEncodeResult<usize> {
-        let mut len = 0;
-        let mut chars = chars;
-        while !chars.is_empty() {
-            match self.encode_inner(chars) {
-                crate::EncodeResult::Chunk(chunk, consumed) => {
-                    let consumed = consumed as usize;
-                    let end = bytes.len() + chunk.len();
-                    if end > 0xFFFF_FFF0 {
-                        if len != 0 {
-                            return crate::ExhaustiveEncodeResult::Encoded(len);
-                        }
-                        return crate::ExhaustiveEncodeResult::Overflow;
-                    }
-                    bytes.extend_from_slice(&chunk);
-                    len += consumed;
-                    // SAFETY: the length is returned from the encode function
-                    chars = unsafe { chars.get_unchecked(consumed..) };
-                }
-                _ if len != 0 => {
-                    return crate::ExhaustiveEncodeResult::Encoded(len);
-                }
-                crate::EncodeResult::InvalidChar(ch, len_chunk) => {
-                    return crate::ExhaustiveEncodeResult::InvalidChar(ch, len_chunk);
-                }
-                crate::EncodeResult::Incomplete => {
-                    return crate::ExhaustiveEncodeResult::Incomplete;
-                }
-                crate::EncodeResult::Empty => {
-                    return crate::ExhaustiveEncodeResult::Empty;
-                }
-                crate::EncodeResult::Utf8(_len) => {
-                    unreachable!("UTF-8 is not supported in this function");
-                }
+        match self.encode_bytes_into(chars, bytes) {
+            crate::ExhaustiveEncodeResult::Encoded((consumed, _)) => {
+                crate::ExhaustiveEncodeResult::Encoded(consumed as usize)
             }
+            crate::ExhaustiveEncodeResult::Empty => crate::ExhaustiveEncodeResult::Encoded(0),
+            crate::ExhaustiveEncodeResult::InvalidChar(ch, len) => {
+                crate::ExhaustiveEncodeResult::InvalidChar(ch, len)
+            }
+            crate::ExhaustiveEncodeResult::Incomplete => crate::ExhaustiveEncodeResult::Incomplete,
+            crate::ExhaustiveEncodeResult::Overflow => crate::ExhaustiveEncodeResult::Overflow,
         }
-        crate::ExhaustiveEncodeResult::Encoded(len)
+    }
+
+    /// Encode as much as possible of `chars` as UTF-16 bytes into `bytes`.
+    ///
+    /// See [`CharsetEncoding::encode_into`](crate::CharsetEncoding::encode_into) for the result.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    #[inline]
+    pub fn encode_bytes_into(
+        self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.encode_bytes_out(chars, bytes)
+    }
+
+    /// [`Utf16Encoding::encode_bytes_into`] for any output buffer.
+    #[cfg(feature = "alloc")]
+    fn encode_bytes_out<O: crate::out_buf::BytesOut + ?Sized>(
+        self,
+        chars: &str,
+        bytes: &mut O,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        if chars.is_empty() {
+            return crate::ExhaustiveEncodeResult::Empty;
+        }
+        let big_endian = matches!(self.0, CharsetEndian::Big);
+        // UTF-16 never needs more than twice the bytes of UTF-8
+        bytes.reserve(chars.len().saturating_mul(2));
+        // SAFETY: `utf8_to_utf16` initializes every byte it reports as written and never reads from `out`.
+        let (consumed, written) = unsafe {
+            bytes.apply_unfilled_uninit(|out| {
+                let result = crate::simd::utf8_to_utf16(chars, big_endian, out);
+                (result, result.1)
+            })
+        };
+        if consumed == 0 {
+            // the builder is at its size limit
+            return crate::ExhaustiveEncodeResult::Overflow;
+        }
+        #[expect(clippy::cast_possible_truncation)]
+        crate::ExhaustiveEncodeResult::Encoded((consumed as u32, written as u32))
     }
 
     /// Encode UTF-16 characters.
@@ -323,56 +385,26 @@ impl Utf16Encoding {
     /// Returns the number of utf-8 bytes consumed.
     #[cfg(feature = "alloc")]
     #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
-    #[allow(clippy::allow_attributes)]
-    #[allow(clippy::missing_inline_in_public_items)]
+    #[inline]
     pub fn encode_native_into_vec(
         chars: &str,
         target: &mut alloc::vec::Vec<u16>,
     ) -> crate::ExhaustiveEncodeResult<usize> {
-        let mut len = 0;
-        let mut chars = chars;
-        while !chars.is_empty() {
-            match Self::UTF16_NATIVE.encode_inner(chars) {
-                crate::EncodeResult::Chunk(chunk, consumed) => {
-                    let consumed = consumed as usize;
-                    let chunk = chunk.as_slice();
-                    debug_assert!(
-                        chunk.len() % 2 == 0,
-                        "The chunk length must be a multiple of 2 bytes."
-                    );
-                    let clen = chunk.len() >> 1_u8;
-                    target.reserve(clen);
-                    #[allow(clippy::cast_ptr_alignment)]
-                    let src = chunk.as_ptr();
-                    // SAFETY: trg is a valid pointer to u16 that is at least `clen` u16 long
-                    let trg = unsafe { target.as_mut_ptr().add(target.len()) };
-                    let trg = trg.cast::<u8>();
-                    // SAFETY: trg is a valid pointer to u8 that is at least `clen * 2` bytes long due to reserve
-                    unsafe { trg.copy_from_nonoverlapping(src, chunk.len()) };
-                    // SAFETY: `clen` number of u16 elements are written to the vector
-                    unsafe { target.set_len(target.len() + clen) };
-                    len += consumed;
-                    // SAFETY: the length is returned from the encode function
-                    chars = unsafe { chars.get_unchecked(consumed..) };
-                }
-                _ if len != 0 => {
-                    return crate::ExhaustiveEncodeResult::Encoded(len);
-                }
-                crate::EncodeResult::InvalidChar(ch, len_chunk) => {
-                    return crate::ExhaustiveEncodeResult::InvalidChar(ch, len_chunk);
-                }
-                crate::EncodeResult::Incomplete => {
-                    return crate::ExhaustiveEncodeResult::Incomplete;
-                }
-                crate::EncodeResult::Empty => {
-                    return crate::ExhaustiveEncodeResult::Empty;
-                }
-                crate::EncodeResult::Utf8(_len) => {
-                    unreachable!("UTF-8 is not supported in this function");
-                }
-            }
-        }
-        crate::ExhaustiveEncodeResult::Encoded(len)
+        // UTF-16 never needs more code units than UTF-8 needs bytes
+        target.reserve(chars.len());
+        let spare = target.spare_capacity_mut();
+        // SAFETY: the spare `u16` capacity is also valid as uninitialized bytes of twice the length.
+        let spare = unsafe {
+            core::slice::from_raw_parts_mut(
+                spare.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                spare.len() << 1_u8,
+            )
+        };
+        let (consumed, written) =
+            crate::simd::utf8_to_utf16(chars, cfg!(target_endian = "big"), spare);
+        // SAFETY: `written` bytes, an even number, have been initialized after the current length.
+        unsafe { target.set_len(target.len() + (written >> 1_u8)) };
+        crate::ExhaustiveEncodeResult::Encoded(consumed)
     }
 
     /// Encode UTF-16 characters.
@@ -400,55 +432,27 @@ impl Utf16Encoding {
     /// Encode UTF-16 characters.
     ///
     /// Returns the number of utf-8 bytes consumed and the number of bytes written as `(consumed, written)`.
-    #[allow(clippy::allow_attributes)]
-    #[allow(clippy::missing_inline_in_public_items)]
+    /// Only whole characters are written; [`Overflow`](crate::ExhaustiveEncodeResult::Overflow) is
+    /// returned when not even the first character fits.
+    #[inline]
     pub fn encode_into_slice_u8(
         self,
         chars: &str,
         slice: &mut [u8],
     ) -> crate::ExhaustiveEncodeResult<(usize, usize)> {
-        let mut build = 0;
-        let mut len = 0;
-        let mut chars = chars;
-        while !chars.is_empty() {
-            match self.encode_inner(chars) {
-                crate::EncodeResult::Chunk(chunk, consumed) => {
-                    let chunk = chunk.as_slice();
-                    let end = build + chunk.len();
-                    if end > slice.len() {
-                        if len != 0 {
-                            return crate::ExhaustiveEncodeResult::Encoded((len, build));
-                        }
-                        return crate::ExhaustiveEncodeResult::Overflow;
-                    }
-                    let consumed = consumed as usize;
-                    // SAFETY: slice is a valid pointer to u8 and has enough space for the chunk
-                    let trg = unsafe { slice.as_mut_ptr().add(build) };
-                    // SAFETY: trg is a valid pointer to u8 that is at least `chunk.len()` bytes long
-                    unsafe { trg.copy_from_nonoverlapping(chunk.as_ptr(), chunk.len()) };
-                    build = end;
-                    len += consumed;
-                    // SAFETY: the length is returned from the encode function
-                    chars = unsafe { chars.get_unchecked(consumed..) };
-                }
-                _ if len != 0 => {
-                    return crate::ExhaustiveEncodeResult::Encoded((len, build));
-                }
-                crate::EncodeResult::InvalidChar(ch, len_chunk) => {
-                    return crate::ExhaustiveEncodeResult::InvalidChar(ch, len_chunk);
-                }
-                crate::EncodeResult::Incomplete => {
-                    return crate::ExhaustiveEncodeResult::Incomplete;
-                }
-                crate::EncodeResult::Empty => {
-                    return crate::ExhaustiveEncodeResult::Empty;
-                }
-                crate::EncodeResult::Utf8(_len) => {
-                    unreachable!("UTF-8 is not supported in this function");
-                }
-            }
+        let big_endian = matches!(self.0, CharsetEndian::Big);
+        // SAFETY: initialized bytes are valid as `MaybeUninit`, and only initialized bytes are written.
+        let out = unsafe {
+            core::slice::from_raw_parts_mut(
+                slice.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                slice.len(),
+            )
+        };
+        let (consumed, written) = crate::simd::utf8_to_utf16(chars, big_endian, out);
+        if consumed == 0 && !chars.is_empty() {
+            return crate::ExhaustiveEncodeResult::Overflow;
         }
-        crate::ExhaustiveEncodeResult::Encoded((len, build))
+        crate::ExhaustiveEncodeResult::Encoded((consumed, written))
     }
 
     /// Encode UTF-16 characters. `chars` must not be empty.
@@ -544,6 +548,26 @@ impl CharsetDecoding for Utf16Encoding {
     fn decode(&self, bytes: &[u8]) -> DecodeResult {
         Self::decode(*self, bytes)
     }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        Self::decode_bytes_into(*self, bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        self.decode_bytes_out(bytes, chars)
+    }
 }
 
 impl crate::CharsetEncoding for Utf16Encoding {
@@ -554,6 +578,36 @@ impl crate::CharsetEncoding for Utf16Encoding {
             return crate::EncodeResult::Empty;
         }
         self.encode_inner(chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        Self::encode_bytes_into(*self, chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.encode_bytes_out(chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.encode_bytes_out(chars, bytes)
     }
 }
 
@@ -694,7 +748,7 @@ impl Utf16CodeUnit {
     pub const fn to_char(self) -> Option<char> {
         if self.0 < 0xD800 || self.0 >= 0xE000 {
             // SAFETY: self.0 is a valid char code point
-            Some(unsafe { core::mem::transmute::<u32, char>(self.0 as u32) })
+            Some(unsafe { char::from_u32_unchecked(self.0 as u32) })
         } else {
             None
         }
@@ -737,14 +791,25 @@ pub enum Utf16Error {
 
 impl core::fmt::Display for Utf16Error {
     #[inline]
-    #[expect(clippy::min_ident_chars)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            Self::NotEvenLength => write!(f, "The input is not a valid UTF-16 sequence since all sequences should be multiples of `u16`."),
+            Self::NotEvenLength => write!(
+                f,
+                "The input is not a valid UTF-16 sequence since all sequences should be multiples of `u16`."
+            ),
             Self::NotAligned => write!(f, "The input should be aligned to 2 bytes."),
-            Self::Incomplete => write!(f, "The input ends with a high surrogate when expecting a low surrogate to follow."),
-            Self::UnexpectedLow(idx) => write!(f, "Expected something that is not a low surrogate, but found one at index {idx}."),
-            Self::ExpectedLow(idx) => write!(f, "Expected a low surrogate, but found something else at index {idx}."),
+            Self::Incomplete => write!(
+                f,
+                "The input ends with a high surrogate when expecting a low surrogate to follow."
+            ),
+            Self::UnexpectedLow(idx) => write!(
+                f,
+                "Expected something that is not a low surrogate, but found one at index {idx}."
+            ),
+            Self::ExpectedLow(idx) => write!(
+                f,
+                "Expected a low surrogate, but found something else at index {idx}."
+            ),
         }
     }
 }
@@ -781,6 +846,9 @@ impl<'a> Utf16String<'a> {
         if bytes_len & 1 != 0 {
             return Err((bytes, Utf16Error::NotEvenLength));
         }
+        if bytes_len == 0 {
+            return Ok(Self { bytes, endian });
+        }
         // if !check_bytes.as_ptr().is_aligned() {
         //     return Err(Utf16Error::NotAligned);
         // }
@@ -807,13 +875,13 @@ impl<'a> Utf16String<'a> {
     ) -> Result<char, Utf16Error> {
         let first = 'block: {
             // SAFETY: check_bytes is a valid pointer to u16
-            let high = unsafe { check_bytes.read() }.to_le();
+            let high = unsafe { check_bytes.read_unaligned() }.to_le();
             if high < 0xD800 || high >= 0xE000 {
                 // SAFETY: check_bytes is a valid pointer to u16
                 check_bytes = unsafe { check_bytes.add(1) };
                 u16_len -= 1;
                 // SAFETY: high is a valid code point
-                let codepoint = unsafe { core::mem::transmute::<u32, char>(high as u32) };
+                let codepoint = unsafe { char::from_u32_unchecked(high as u32) };
                 break 'block codepoint;
             }
             if high >= 0xDC00 {
@@ -822,8 +890,8 @@ impl<'a> Utf16String<'a> {
             if u16_len == 1 {
                 return Err(Utf16Error::Incomplete);
             }
-            // SAFETY: check_bytes is a valid pointer to u16
-            let low = unsafe { check_bytes.read() }.to_le();
+            // SAFETY: `u16_len >= 2`, so the next u16 is in bounds
+            let low = unsafe { check_bytes.wrapping_add(1).read_unaligned() }.to_le();
             if low < 0xDC00 || low >= 0xE000 {
                 return Err(Utf16Error::ExpectedLow(bytes_len - (u16_len << 1)));
             }
@@ -832,11 +900,11 @@ impl<'a> Utf16String<'a> {
             u16_len -= 2;
             let uc = 0x1_0000 + ((((high as u32) & 0x03FF) << 10_u8) | (low & 0x03FF) as u32);
             // SAFETY: the codepoint is valid
-            unsafe { core::mem::transmute::<u32, char>(uc) }
+            unsafe { char::from_u32_unchecked(uc) }
         };
         while u16_len != 0 {
             // SAFETY: check_bytes is a valid pointer to u16
-            let high = unsafe { check_bytes.read() }.to_le();
+            let high = unsafe { check_bytes.read_unaligned() }.to_le();
             if high < 0xD800 || high >= 0xE000 {
                 // SAFETY: check_bytes is a valid pointer to u16
                 check_bytes = unsafe { check_bytes.add(1) };
@@ -849,8 +917,8 @@ impl<'a> Utf16String<'a> {
             if u16_len == 1 {
                 return Err(Utf16Error::Incomplete);
             }
-            // SAFETY: check_bytes is a valid pointer to u16
-            let low = unsafe { check_bytes.read() }.to_le();
+            // SAFETY: `u16_len >= 2`, so the next u16 is in bounds
+            let low = unsafe { check_bytes.wrapping_add(1).read_unaligned() }.to_le();
             if low < 0xDC00 || low >= 0xE000 {
                 return Err(Utf16Error::ExpectedLow(bytes_len - (u16_len << 1)));
             }
@@ -869,13 +937,13 @@ impl<'a> Utf16String<'a> {
     ) -> Result<char, Utf16Error> {
         let first = 'block: {
             // SAFETY: check_bytes is a valid pointer to u16
-            let high = unsafe { check_bytes.read() }.to_be();
+            let high = unsafe { check_bytes.read_unaligned() }.to_be();
             if high < 0xD800 || high >= 0xE000 {
                 // SAFETY: check_bytes is a valid pointer to u16
                 check_bytes = unsafe { check_bytes.add(1) };
                 u16_len -= 1;
                 // SAFETY: high is a valid code point
-                let codepoint = unsafe { core::mem::transmute::<u32, char>(high as u32) };
+                let codepoint = unsafe { char::from_u32_unchecked(high as u32) };
                 break 'block codepoint;
             }
             if high >= 0xDC00 {
@@ -884,8 +952,8 @@ impl<'a> Utf16String<'a> {
             if u16_len == 1 {
                 return Err(Utf16Error::Incomplete);
             }
-            // SAFETY: check_bytes is a valid pointer to u16
-            let low = unsafe { check_bytes.read() }.to_be();
+            // SAFETY: `u16_len >= 2`, so the next u16 is in bounds
+            let low = unsafe { check_bytes.wrapping_add(1).read_unaligned() }.to_be();
             if low < 0xDC00 || low >= 0xE000 {
                 return Err(Utf16Error::ExpectedLow(bytes_len - (u16_len << 1)));
             }
@@ -894,11 +962,11 @@ impl<'a> Utf16String<'a> {
             u16_len -= 2;
             let uc = 0x1_0000 + ((((high as u32) & 0x03FF) << 10_u8) | (low & 0x03FF) as u32);
             // SAFETY: the codepoint is valid
-            unsafe { core::mem::transmute::<u32, char>(uc) }
+            unsafe { char::from_u32_unchecked(uc) }
         };
         while u16_len != 0 {
             // SAFETY: check_bytes is a valid pointer to u16
-            let high = unsafe { check_bytes.read() }.to_be();
+            let high = unsafe { check_bytes.read_unaligned() }.to_be();
             if high < 0xD800 || high >= 0xE000 {
                 // SAFETY: check_bytes is a valid pointer to u16
                 check_bytes = unsafe { check_bytes.add(1) };
@@ -911,8 +979,8 @@ impl<'a> Utf16String<'a> {
             if u16_len == 1 {
                 return Err(Utf16Error::Incomplete);
             }
-            // SAFETY: check_bytes is a valid pointer to u16
-            let low = unsafe { check_bytes.read() }.to_be();
+            // SAFETY: `u16_len >= 2`, so the next u16 is in bounds
+            let low = unsafe { check_bytes.wrapping_add(1).read_unaligned() }.to_be();
             if low < 0xDC00 || low >= 0xE000 {
                 return Err(Utf16Error::ExpectedLow(bytes_len - (u16_len << 1)));
             }
@@ -980,7 +1048,6 @@ impl Utf16Units<'_> {
 
 impl core::fmt::Debug for Utf16Units<'_> {
     #[inline]
-    #[expect(clippy::min_ident_chars)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("Utf16Units")
             .field(&self.bytes)
@@ -1000,7 +1067,7 @@ impl core::iter::Iterator for Utf16Units<'_> {
         #[expect(clippy::cast_ptr_alignment)]
         let unit = self.bytes.as_slice().as_ptr().cast::<u16>();
         // SAFETY: unit is a valid pointer to u16
-        let unit = unsafe { unit.read() };
+        let unit = unsafe { unit.read_unaligned() };
         self.bytes.make_sliced(2..);
         let unit = match self.endian {
             CharsetEndian::Big => unit.to_be(),
@@ -1030,7 +1097,7 @@ impl core::iter::Iterator for Utf16Units<'_> {
         // SAFETY: unit is a valid pointer to u16
         let unit = unsafe { unit.add(self.len() - 1) };
         // SAFETY: unit is a valid pointer to u16
-        let unit = unsafe { unit.read() };
+        let unit = unsafe { unit.read_unaligned() };
         let unit = match self.endian {
             CharsetEndian::Big => unit.to_be(),
             CharsetEndian::Little => unit.to_le(),
@@ -1048,8 +1115,8 @@ impl core::iter::Iterator for Utf16Units<'_> {
         // SAFETY: unit is a valid pointer to u16
         let unit = unsafe { unit.add(n) };
         // SAFETY: unit is a valid pointer to u16
-        let unit = unsafe { unit.read() };
-        self.bytes.make_sliced((n << 1_u8)..);
+        let unit = unsafe { unit.read_unaligned() };
+        self.bytes.make_sliced(((n + 1) << 1_u8)..);
         let unit = match self.endian {
             CharsetEndian::Big => unit.to_be(),
             CharsetEndian::Little => unit.to_le(),
@@ -1079,7 +1146,7 @@ impl core::iter::DoubleEndedIterator for Utf16Units<'_> {
         // SAFETY: unit is a valid pointer to u16
         let unit = unsafe { unit.add(len - 1) };
         // SAFETY: unit is a valid pointer to u16
-        let unit = unsafe { unit.read() };
+        let unit = unsafe { unit.read_unaligned() };
         self.bytes.make_sliced(0..(len - 1) << 1_u8);
         let unit = match self.endian {
             CharsetEndian::Big => unit.to_be(),
@@ -1099,7 +1166,7 @@ impl core::iter::DoubleEndedIterator for Utf16Units<'_> {
         // SAFETY: unit is a valid pointer to u16
         let unit = unsafe { unit.add(len - n - 1) };
         // SAFETY: unit is a valid pointer to u16
-        let unit = unsafe { unit.read() };
+        let unit = unsafe { unit.read_unaligned() };
         self.bytes.make_sliced(0..(len - n - 1) << 1_u8);
         let unit = match self.endian {
             CharsetEndian::Big => unit.to_be(),
@@ -1115,7 +1182,6 @@ pub struct Utf16Chars<'a>(Utf16Units<'a>);
 
 impl core::fmt::Debug for Utf16Chars<'_> {
     #[inline]
-    #[expect(clippy::min_ident_chars)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("Utf16Chars")
             .field(&self.0.bytes)
@@ -1138,9 +1204,8 @@ impl core::iter::Iterator for Utf16Chars<'_> {
             #[expect(clippy::cast_lossless)]
             let low = (self.0.next()?.0 & 0x03FF) as u32;
             let uc = 0x1_0000 + ((high << 10) | low);
-            #[expect(clippy::transmute_int_to_char)]
             // SAFETY: uc is a valid code point
-            Some(unsafe { core::mem::transmute::<u32, char>(uc) })
+            Some(unsafe { char::from_u32_unchecked(uc) })
         }
     }
 
@@ -1165,51 +1230,58 @@ impl core::iter::DoubleEndedIterator for Utf16Chars<'_> {
             #[expect(clippy::cast_lossless)]
             let high = (self.0.next_back()?.0 & 0x03FF) as u32;
             let uc = 0x1_0000 + ((high << 10) | low);
-            #[expect(clippy::transmute_int_to_char)]
             // SAFETY: uc is a valid code point
-            Some(unsafe { core::mem::transmute::<u32, char>(uc) })
+            Some(unsafe { char::from_u32_unchecked(uc) })
         }
     }
 }
 
 #[inline]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "each block is a single element copy"
+)]
 const unsafe fn from_latin1_const_raw(latin1: *const u8, utf16: *mut u16, mut len: usize) {
     loop {
         len -= 1;
         if len != 0 {
-            let byte = *latin1.add(len);
-            *utf16.add(len) = byte as u16;
+            // SAFETY: the caller guarantees `len` readable and writable elements.
+            unsafe { *utf16.add(len) = *latin1.add(len) as u16 };
             continue;
         }
-        let byte = *latin1;
-        *utf16.add(len) = byte as u16;
+        // SAFETY: the caller guarantees at least one readable and writable element.
+        unsafe { *utf16 = *latin1 as u16 };
         return;
     }
 }
 #[inline]
 const fn min_usize(val0: usize, val1: usize) -> usize {
-    if val0 < val1 {
-        val0
-    } else {
-        val1
-    }
+    if val0 < val1 { val0 } else { val1 }
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 #[target_feature(enable = "avx2")]
+#[expect(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::semicolon_outside_block,
+    reason = "the block is one 16 byte step"
+)]
 unsafe fn from_latin1_avx2(mut input: *const u8, mut output: *mut u16, mut len: usize) {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm256_cvtepu8_epi16, _mm256_storeu_si256, _mm_loadu_si128,
+        __m128i, __m256i, _mm_loadu_si128, _mm256_cvtepu8_epi16, _mm256_storeu_si256,
     };
 
     // Process 16 bytes at a time with AVX2
     #[expect(clippy::cast_ptr_alignment)]
     while len >= 16 {
-        let data = _mm_loadu_si128(input.cast::<__m128i>());
-        let data = _mm256_cvtepu8_epi16(data);
-        _mm256_storeu_si256(output.cast::<__m256i>(), data);
-        input = input.add(16);
-        output = output.add(16);
+        // SAFETY: the caller guarantees `len >= 16` readable bytes and writable units.
+        unsafe {
+            let data = _mm_loadu_si128(input.cast::<__m128i>());
+            let data = _mm256_cvtepu8_epi16(data);
+            _mm256_storeu_si256(output.cast::<__m256i>(), data);
+            input = input.add(16);
+            output = output.add(16);
+        }
         len -= 16;
     }
 
@@ -1222,128 +1294,4 @@ unsafe fn from_latin1_avx2(mut input: *const u8, mut output: *mut u16, mut len: 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CharsetEncoding, ExhaustiveDecodeResult};
-
-    #[test]
-    fn test_utf16_le() {
-        let utf16 = UTF16_LE;
-        {
-            let bytes = [0x61, 0x00, 0x62, 0x00, 0x63, 0x00];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Char('a', 2));
-            assert_eq!(
-                utf16.encode("abc"),
-                crate::EncodeResult::Chunk(
-                    bytedata::ByteChunk::from_slice(&[0x61, 0x00, 0x62, 0x00, 0x63, 0x00]),
-                    3
-                )
-            );
-        };
-        {
-            let bytes = [0x61];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Incomplete);
-        };
-        {
-            let res = utf16.decode(&[]);
-            assert_eq!(res, DecodeResult::Empty);
-        };
-        {
-            let bytes = [0x00, 0xD8, 0x00, 0xDC];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Char('𐀀', 4));
-        };
-        {
-            let bytes = [0x00, 0xD8];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Incomplete);
-        };
-        {
-            let bytes = [0x00, 0xD8, 0x00, 0x00];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::InvalidChar(0xD800, 2));
-        };
-    }
-
-    #[test]
-    fn test_utf16_be() {
-        let utf16 = UTF16_BE;
-        {
-            let bytes = [0x00, 0x61, 0x00, 0x62, 0x00, 0x63];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Char('a', 2));
-            assert_eq!(
-                utf16.encode("abc"),
-                crate::EncodeResult::Chunk(
-                    bytedata::ByteChunk::from_slice(&[0x00, 0x61, 0x00, 0x62, 0x00, 0x63]),
-                    3
-                )
-            );
-        };
-        {
-            let bytes = [0x61];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Incomplete);
-        };
-        {
-            let res = utf16.decode(&[]);
-            assert_eq!(res, DecodeResult::Empty);
-        };
-        {
-            let bytes = [0xD8, 0x00, 0xDC, 0x00];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Char('𐀀', 4));
-        };
-        {
-            let bytes = [0xD8, 0x00];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::Incomplete);
-        };
-        {
-            let bytes = [0xD8, 0x00, 0x00, 0x00];
-            let res = utf16.decode(&bytes);
-            assert_eq!(res, DecodeResult::InvalidChar(0xD800, 2));
-        };
-    }
-
-    #[test]
-    fn test_utf16_native() {
-        {
-            let res = Utf16Encoding::decode_native_const(&[0x0061, 0x0062, 0x0063]);
-            assert_eq!(res, DecodeResult::Char('a', 2));
-        };
-        {
-            let res = Utf16Encoding::decode_native_const(&[0xD800, 0xDC00]);
-            assert_eq!(res, DecodeResult::Char('𐀀', 4));
-        };
-        {
-            let res = Utf16Encoding::decode_native_const(&[0xD800]);
-            assert_eq!(res, DecodeResult::Incomplete);
-        };
-        {
-            let res = Utf16Encoding::decode_native_const(&[0xD800, 0x0000]);
-            assert_eq!(res, DecodeResult::InvalidChar(0xD800, 2));
-        };
-        #[cfg(feature = "alloc")]
-        {
-            let mut buff = bytedata::SharedStrBuilder::new();
-            let res = Utf16Encoding::decode_native_into(
-                &[0x0061, 0x0062, 0x0063, 0xD800, 0xDC00, 0x0064],
-                &mut buff,
-            );
-            assert_eq!(res, ExhaustiveDecodeResult::Decoded(6));
-            assert_eq!(buff.as_str(), "abc𐀀d");
-        };
-        {
-            static DATA: &[u8; 15] = b"this is a test\x9C";
-            let mut utf16 = [MaybeUninit::uninit(); 32];
-            let encoded = Utf16Encoding::from_latin1_uninit(DATA, &mut utf16);
-            assert_eq!(encoded.len(), DATA.len());
-            for i in 0..DATA.len() {
-                assert_eq!(encoded[i], u16::from(DATA[i]));
-            }
-        }
-    }
-}
+mod tests;

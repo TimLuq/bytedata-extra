@@ -39,6 +39,10 @@ pub use iso_7::*;
 mod iso_8;
 #[cfg(feature = "iso-8859-8")]
 pub use iso_8::*;
+#[cfg(feature = "iso-8859-8-i")]
+mod iso_8_i;
+#[cfg(feature = "iso-8859-8-i")]
+pub use iso_8_i::*;
 #[cfg(feature = "iso-8859-9")]
 mod iso_9;
 #[cfg(feature = "iso-8859-9")]
@@ -69,6 +73,29 @@ mod iso_16;
 pub use iso_16::*;
 
 /// The ISO-8859-1 charset.
+#[cfg_attr(
+    not(any(
+        feature = "iso-8859-1",
+        feature = "iso-8859-2",
+        feature = "iso-8859-3",
+        feature = "iso-8859-4",
+        feature = "iso-8859-5",
+        feature = "iso-8859-6",
+        feature = "iso-8859-7",
+        feature = "iso-8859-8",
+        feature = "iso-8859-9",
+        feature = "iso-8859-10",
+        feature = "iso-8859-11",
+        feature = "iso-8859-13",
+        feature = "iso-8859-14",
+        feature = "iso-8859-15",
+        feature = "iso-8859-16",
+    )),
+    expect(
+        dead_code,
+        reason = "the base of every ISO-8859 code page, unused without any of them"
+    )
+)]
 pub(crate) const ISO_8859_1_CHARSET: [char; 128] = [
     '\u{0080}', '\u{0081}', '\u{0082}', '\u{0083}', '\u{0084}', '\u{0085}', '\u{0086}', '\u{0087}',
     '\u{0088}', '\u{0089}', '\u{008A}', '\u{008B}', '\u{008C}', '\u{008D}', '\u{008E}', '\u{008F}',

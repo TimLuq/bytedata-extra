@@ -183,7 +183,7 @@ const fn encode_const_inner(chars: &'static [char; 256], data: &str) -> crate::E
         if buff_off != buf.len() {
             chardata = match bytedata::const_slice_str(chardata, (b_len as usize)..chardata.len()) {
                 bytedata::StrSliceResult::OutOfBounds | bytedata::StrSliceResult::InvalidUtf8 => {
-                    break
+                    break;
                 }
                 bytedata::StrSliceResult::Success(x) => x,
             };

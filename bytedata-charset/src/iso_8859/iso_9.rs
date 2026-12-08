@@ -17,7 +17,7 @@ const ISO_8859_9_CHARSET: [char; 128] = {
 pub static ISO_8859_9: Iso8859_9 = Iso8859_9::new();
 
 /// A mapper from bytes over 128 to the corresponding unicode character.
-const ENCODER: AsciiCompatible = AsciiCompatible::new(
+static ENCODER: AsciiCompatible = AsciiCompatible::new(
     <Iso8859_9 as crate::Charset>::CHARSET_NAME,
     &ISO_8859_9_CHARSET,
 );
@@ -122,6 +122,26 @@ impl crate::CharsetDecoding for Iso8859_9 {
     fn decode(&self, bytes: &[u8]) -> crate::DecodeResult {
         Self::decode(self, bytes)
     }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        ENCODER.decode_into(bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        crate::CharsetDecoding::decode_into_string(&ENCODER, bytes, chars)
+    }
 }
 
 #[cfg_attr(docsrs, doc(cfg(feature = "iso-8859-9")))]
@@ -129,5 +149,35 @@ impl crate::CharsetEncoding for Iso8859_9 {
     #[inline]
     fn encode(&self, chars: &str) -> crate::EncodeResult {
         Self::encode(self, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        ENCODER.encode_into(chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_vec(&ENCODER, chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_bytes(&ENCODER, chars, bytes)
     }
 }

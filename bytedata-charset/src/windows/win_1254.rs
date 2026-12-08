@@ -3,9 +3,9 @@ use crate::ascii7_compat::AsciiCompatible;
 const WIN_1254_CHARSET: [char; 128] = {
     let mut charset = super::WIN_1252_CHARSET;
 
-    charset[0x8e & 0x7F] = '\0';
-
-    charset[0x9e & 0x7F] = '\0';
+    // windows-1252 has `Ž` and `ž` at these bytes
+    charset[0x8e & 0x7F] = '\u{008E}';
+    charset[0x9e & 0x7F] = '\u{009E}';
 
     charset[0xd0 & 0x7F] = '\u{011E}';
     charset[0xdd & 0x7F] = '\u{0130}';
@@ -23,7 +23,7 @@ const WIN_1254_CHARSET: [char; 128] = {
 pub static WINDOWS_1254: Windows1254 = Windows1254::new();
 
 /// A mapper from bytes over 128 to the corresponding unicode character.
-const ENCODER: AsciiCompatible = AsciiCompatible::new(
+static ENCODER: AsciiCompatible = AsciiCompatible::new(
     <Windows1254 as crate::Charset>::CHARSET_NAME,
     &WIN_1254_CHARSET,
 );
@@ -128,6 +128,26 @@ impl crate::CharsetDecoding for Windows1254 {
     fn decode(&self, bytes: &[u8]) -> crate::DecodeResult {
         Self::decode(self, bytes)
     }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        ENCODER.decode_into(bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        crate::CharsetDecoding::decode_into_string(&ENCODER, bytes, chars)
+    }
 }
 
 #[cfg_attr(docsrs, doc(cfg(feature = "windows-1254")))]
@@ -135,5 +155,35 @@ impl crate::CharsetEncoding for Windows1254 {
     #[inline]
     fn encode(&self, chars: &str) -> crate::EncodeResult {
         Self::encode(self, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        ENCODER.encode_into(chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_vec(&ENCODER, chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        crate::CharsetEncoding::encode_into_bytes(&ENCODER, chars, bytes)
     }
 }

@@ -12,6 +12,8 @@ pub enum DecodeResult {
     Incomplete,
     /// The data input was empty and no more data is expected.
     Empty,
+    /// The next number of bytes represent multiple characters. The characters and the number of bytes consumed are returned.
+    MultiChar(char, char, u16),
 }
 
 /// The result of an exhaustive charset decoding operation.

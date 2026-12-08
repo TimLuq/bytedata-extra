@@ -25,36 +25,21 @@ impl GbkEncoding {
     }
 
     /// Decode a GBK byte sequence.
+    ///
+    /// GBK is decoded exactly like GB18030.
     #[inline]
     #[must_use]
     pub const fn decode_const(&self, bytes: &[u8]) -> crate::DecodeResult {
-        if bytes.is_empty() {
-            return crate::DecodeResult::Empty;
-        }
-        match core::str::from_utf8(bytes) {
-            Ok(st) => crate::DecodeResult::Utf8(st.len() as u64),
-            Err(err) => {
-                let vp = err.valid_up_to();
-                if vp != 0 {
-                    return crate::DecodeResult::Utf8(vp as u64);
-                }
-                if err.error_len().is_some() {
-                    crate::DecodeResult::InvalidChar(bytes[0] as u32, 1)
-                } else {
-                    crate::DecodeResult::Incomplete
-                }
-            }
-        }
+        self.0.decode_const(bytes)
     }
 
     /// Encode a GBK character sequence.
+    ///
+    /// Unlike GB18030, characters that need four bytes can not be encoded and `€` is encoded as `0x80`.
     #[inline]
     #[must_use]
     pub const fn encode_const(&self, chars: &str) -> crate::EncodeResult {
-        if chars.is_empty() {
-            return crate::EncodeResult::Empty;
-        }
-        crate::EncodeResult::Utf8(chars.len() as u64)
+        self.0.encode_const(chars)
     }
 
     /// Detect if the given bytes are GBK encoded.
@@ -64,7 +49,7 @@ impl GbkEncoding {
         if bytes.is_empty() {
             return crate::detect::DetectionResult::Incomplete;
         }
-        GBK.0.detect_const_self(bytes)
+        super::Gb18030Encoding::detect_const(bytes)
     }
 }
 
@@ -103,7 +88,7 @@ impl crate::Charset for GbkEncoding {
 impl crate::detect::CharsetDetector for GbkEncoding {
     #[inline]
     fn detect(&self, bytes: &[u8]) -> crate::detect::DetectionResult {
-        self.0.detect(bytes)
+        Self::detect_const(bytes)
     }
 }
 
@@ -111,7 +96,27 @@ impl crate::detect::CharsetDetector for GbkEncoding {
 impl crate::CharsetDecoding for GbkEncoding {
     #[inline]
     fn decode(&self, bytes: &[u8]) -> crate::DecodeResult {
-        self.0.decode(bytes)
+        self.decode_const(bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        chars: &mut bytedata::SharedStrBuilder,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        self.0.decode_into_inner(bytes, chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn decode_into_string(
+        &self,
+        bytes: &[u8],
+        chars: &mut alloc::string::String,
+    ) -> crate::ExhaustiveDecodeResult<(u32, u32)> {
+        self.0.decode_into_inner(bytes, chars)
     }
 }
 
@@ -119,6 +124,36 @@ impl crate::CharsetDecoding for GbkEncoding {
 impl crate::CharsetEncoding for GbkEncoding {
     #[inline]
     fn encode(&self, chars: &str) -> crate::EncodeResult {
-        self.0.encode(chars)
+        self.encode_const(chars)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into(
+        &self,
+        chars: &str,
+        bytes: &mut bytedata::SharedBytesBuilder,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.0.encode_into_inner(chars, bytes)
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn encode_into_vec(
+        &self,
+        chars: &str,
+        bytes: &mut alloc::vec::Vec<u8>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.0.encode_into_inner(chars, bytes)
+    }
+
+    #[cfg(feature = "bytes_1")]
+    #[inline]
+    fn encode_into_bytes(
+        &self,
+        chars: &str,
+        bytes: &mut bytes_1::BytesMut,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        self.0.encode_into_inner(chars, bytes)
     }
 }
