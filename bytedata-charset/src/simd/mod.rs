@@ -7,7 +7,8 @@
 //! - aarch64 (little endian): NEON, which is always available,
 //! - tests: a portable emulation on plain arrays, used to check the algorithms themselves.
 //!
-//! The UTF-8 validator additionally has dedicated 256-bit AVX2 and 512-bit AVX-512 versions in [`utf8_x86`].
+//! The UTF-8 validator additionally has dedicated 256-bit AVX2 and 512-bit AVX-512 versions in [`utf8_x86`],
+//! and UTF-16 to UTF-8 transcoding a 512-bit AVX-512 VBMI2 version in `utf16_avx512`.
 
 #![cfg_attr(
     any(
@@ -61,6 +62,8 @@ mod mutf8;
 mod single_byte;
 mod tables;
 mod utf16;
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+mod utf16_avx512;
 mod utf8_validate;
 
 #[cfg(test)]
@@ -76,7 +79,9 @@ pub(crate) use mutf8::copy_until_surrogate;
         reason = "only used by the ASCII-compatible code pages"
     )
 )]
-pub(crate) use single_byte::{SingleByteTables, decode_single_byte};
+pub(crate) use single_byte::{
+    SingleByteEncodeTables, SingleByteTables, decode_single_byte, encode_single_byte,
+};
 pub(crate) use utf8_validate::utf8_valid_start;
 #[cfg(all(feature = "java", feature = "alloc"))]
 pub(crate) use utf8_validate::utf8_valid_start_surrogates;
@@ -150,17 +155,7 @@ pub(crate) trait V128: Copy {
     /// Table lookup in 128 entries: `out[i] = tables[idx[i] / 16][idx[i] % 16]` for `idx[i] < 128`.
     #[inline(always)]
     unsafe fn lookup128(tables: &[Self; 8], idx: Self) -> Self {
-        let high = idx.and(Self::splat8(0x70));
-        let low = idx.and(Self::splat8(0x0F));
-        let mut out = Self::zero();
-        let mut i = 0;
-        while i < 8 {
-            #[expect(clippy::cast_possible_truncation)]
-            let select = high.eq8(Self::splat8((i as u8) << 4));
-            out = out.or(select.and(Self::lookup16(tables[i], low)));
-            i += 1;
-        }
-        out
+        lookup128_nibbles(tables, idx)
     }
 
     /// The bytes of `prev` and `self` concatenated, shifted to give each lane the byte 1 position before it.
@@ -196,4 +191,35 @@ pub(crate) trait V128: Copy {
     unsafe fn zip_hi8(a: Self, b: Self) -> Self;
     /// Swap the bytes of every `u16` lane.
     unsafe fn swap16(self) -> Self;
+    /// `u16` lanes: wrapping addition.
+    unsafe fn add16(self, other: Self) -> Self;
+    /// Zero-extend the 16 bytes to `u16` and store them as 32 bytes at `out`,
+    /// in big-endian byte order when `big_endian` is set and little-endian otherwise.
+    #[inline(always)]
+    unsafe fn store_widened(self, out: *mut u8, big_endian: bool) {
+        let zero = Self::zero();
+        if big_endian {
+            Self::zip_lo8(zero, self).store(out);
+            Self::zip_hi8(zero, self).store(out.add(16));
+        } else {
+            Self::zip_lo8(self, zero).store(out);
+            Self::zip_hi8(self, zero).store(out.add(16));
+        }
+    }
+}
+
+/// [`V128::lookup128`] from 16-entry lookups: one per table, each selected by the high nibble of the index.
+#[inline(always)]
+pub(crate) unsafe fn lookup128_nibbles<V: V128>(tables: &[V; 8], idx: V) -> V {
+    let high = idx.and(V::splat8(0x70));
+    let low = idx.and(V::splat8(0x0F));
+    let mut out = V::zero();
+    let mut i = 0;
+    while i < 8 {
+        #[expect(clippy::cast_possible_truncation)]
+        let select = high.eq8(V::splat8((i as u8) << 4));
+        out = out.or(select.and(V::lookup16(tables[i], low)));
+        i += 1;
+    }
+    out
 }

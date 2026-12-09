@@ -184,10 +184,10 @@ pub(crate) fn has_avx512bw() -> bool {
 pub(crate) unsafe fn valid_prefix_avx512bw(bytes: &[u8]) -> usize {
     use arch::{
         __m128i, __m512i, _mm_loadu_si128, _mm512_alignr_epi8, _mm512_and_si512,
-        _mm512_broadcast_i32x4, _mm512_loadu_si512, _mm512_movepi8_mask, _mm512_or_si512,
-        _mm512_permutex2var_epi64, _mm512_set_epi64, _mm512_set1_epi8, _mm512_setzero_si512,
-        _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_subs_epu8, _mm512_test_epi8_mask,
-        _mm512_test_epi64_mask, _mm512_xor_si512,
+        _mm512_broadcast_i32x4, _mm512_cmpgt_epu8_mask, _mm512_loadu_si512, _mm512_movepi8_mask,
+        _mm512_or_si512, _mm512_permutex2var_epi64, _mm512_set_epi64, _mm512_set1_epi8,
+        _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_subs_epu8,
+        _mm512_test_epi8_mask, _mm512_test_epi64_mask, _mm512_xor_si512,
     };
 
     #[inline]
@@ -213,64 +213,113 @@ pub(crate) unsafe fn valid_prefix_avx512bw(bytes: &[u8]) -> usize {
     // i.e. the current block moved up by one 128-bit lane
     let lane_shift = _mm512_set_epi64(13, 12, 11, 10, 9, 8, 7, 6);
 
+    // The error flags of the 64 bytes of `input`, given the 64 bytes before them.
+    let check = |prev_input: __m512i, input: __m512i| -> __m512i {
+        // the previous 1, 2 and 3 bytes for every position
+        let carry = _mm512_permutex2var_epi64(prev_input, lane_shift, input);
+        let prev1 = _mm512_alignr_epi8(input, carry, 15);
+        let prev2 = _mm512_alignr_epi8(input, carry, 14);
+        let prev3 = _mm512_alignr_epi8(input, carry, 13);
+
+        let b1h = _mm512_shuffle_epi8(
+            byte_1_high,
+            _mm512_and_si512(_mm512_srli_epi16(prev1, 4), low_nibble),
+        );
+        let b1l = _mm512_shuffle_epi8(byte_1_low, _mm512_and_si512(prev1, low_nibble));
+        let b2h = _mm512_shuffle_epi8(
+            byte_2_high,
+            _mm512_and_si512(_mm512_srli_epi16(input, 4), low_nibble),
+        );
+        let special = _mm512_and_si512(_mm512_and_si512(b1h, b1l), b2h);
+
+        // continuation bytes that are required by a 3- or 4-byte lead
+        let must_continue = _mm512_and_si512(
+            _mm512_or_si512(
+                _mm512_subs_epu8(prev2, third_byte_min),
+                _mm512_subs_epu8(prev3, fourth_byte_min),
+            ),
+            high_bit,
+        );
+        _mm512_xor_si512(must_continue, special)
+    };
+    // The resume point for the first error flag in `error` of the block at `at`.
+    let first_error = |error: __m512i, at: usize| -> usize {
+        // everything before the character containing the byte before the first flag is valid
+        let flagged = _mm512_test_epi8_mask(error, error);
+        resume_point(bytes, at + flagged.trailing_zeros() as usize)
+    };
+    // whether a sequence is left unfinished at the end of `prev_input`, which is a byte above its maximum
+    let incomplete = |prev_input: __m512i| _mm512_cmpgt_epu8_mask(prev_input, incomplete_max) != 0;
+
     let len = bytes.len();
     let ptr = bytes.as_ptr();
     let mut prev_input = _mm512_setzero_si512();
-    let mut prev_incomplete = _mm512_setzero_si512();
     let mut pos = 0;
+    // 128 bytes at a time with one branch for an all-ASCII group and one for errors: a branch per block makes pure
+    // ASCII a third slower, while groups of 256 bytes are rarely all ASCII in mostly ASCII text.
+    while pos + 128 <= len {
+        // SAFETY: `pos + 128 <= len`.
+        let [in0, in1] = unsafe {
+            let at = ptr.wrapping_add(pos).cast::<__m512i>();
+            [
+                _mm512_loadu_si512(at),
+                _mm512_loadu_si512(at.wrapping_add(1)),
+            ]
+        };
+        if _mm512_movepi8_mask(_mm512_or_si512(in0, in1)) == 0 {
+            // all ASCII: only a sequence left unfinished at the end of the previous group can be an error
+            if incomplete(prev_input) {
+                return resume_point(bytes, pos);
+            }
+        } else {
+            let err0 = check(prev_input, in0);
+            let err1 = check(in0, in1);
+            let error = _mm512_or_si512(err0, err1);
+            if _mm512_test_epi64_mask(error, error) != 0 {
+                if _mm512_test_epi64_mask(err0, err0) != 0 {
+                    return first_error(err0, pos);
+                }
+                return first_error(err1, pos + 64);
+            }
+        }
+        prev_input = in1;
+        pos += 128;
+    }
     while pos + 64 <= len {
         // SAFETY: `pos + 64 <= len`.
         let input = unsafe { _mm512_loadu_si512(ptr.wrapping_add(pos).cast::<__m512i>()) };
         if _mm512_movepi8_mask(input) == 0 {
-            // all ASCII: only a sequence left unfinished by the previous block can be an error
-            if _mm512_test_epi64_mask(prev_incomplete, prev_incomplete) != 0 {
+            if incomplete(prev_input) {
                 return resume_point(bytes, pos);
             }
         } else {
-            // the previous 1, 2 and 3 bytes for every position
-            let carry = _mm512_permutex2var_epi64(prev_input, lane_shift, input);
-            let prev1 = _mm512_alignr_epi8(input, carry, 15);
-            let prev2 = _mm512_alignr_epi8(input, carry, 14);
-            let prev3 = _mm512_alignr_epi8(input, carry, 13);
-
-            let b1h = _mm512_shuffle_epi8(
-                byte_1_high,
-                _mm512_and_si512(_mm512_srli_epi16(prev1, 4), low_nibble),
-            );
-            let b1l = _mm512_shuffle_epi8(byte_1_low, _mm512_and_si512(prev1, low_nibble));
-            let b2h = _mm512_shuffle_epi8(
-                byte_2_high,
-                _mm512_and_si512(_mm512_srli_epi16(input, 4), low_nibble),
-            );
-            let special = _mm512_and_si512(_mm512_and_si512(b1h, b1l), b2h);
-
-            // continuation bytes that are required by a 3- or 4-byte lead
-            let must_continue = _mm512_and_si512(
-                _mm512_or_si512(
-                    _mm512_subs_epu8(prev2, third_byte_min),
-                    _mm512_subs_epu8(prev3, fourth_byte_min),
-                ),
-                high_bit,
-            );
-            prev_incomplete = _mm512_subs_epu8(input, incomplete_max);
-            let error = _mm512_xor_si512(must_continue, special);
-            let flagged = _mm512_test_epi8_mask(error, error);
-            if flagged != 0 {
-                // errors are flagged on the last byte of an offending byte pair, so everything
-                // before the character containing the byte preceding the first flag is valid
-                return resume_point(bytes, pos + flagged.trailing_zeros() as usize);
+            let error = check(prev_input, input);
+            if _mm512_test_epi64_mask(error, error) != 0 {
+                return first_error(error, pos);
             }
         }
         prev_input = input;
         pos += 64;
     }
-    if len - pos >= 32 {
-        // finish the tail with AVX2 (implied by AVX-512BW), seeded from a character boundary
+    // SAFETY: AVX-512BW implies AVX2.
+    unsafe { finish_avx512bw(bytes, pos) }
+}
+
+/// Finish [`valid_prefix_avx512bw`] after the whole blocks: everything before `pos` has been checked.
+///
+/// ## Safety
+///
+/// The CPU must support AVX2.
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+#[inline]
+unsafe fn finish_avx512bw(bytes: &[u8], pos: usize) -> usize {
+    if bytes.len() - pos >= 32 {
+        // finish the tail with AVX2, seeded from a character boundary
         let start = resume_point(bytes, pos);
         // SAFETY: `start <= len`.
         #[cfg(feature = "avx")]
         let tail = unsafe { bytes.get_unchecked(start..) };
-        // SAFETY: AVX-512BW implies AVX2.
+        // SAFETY: guaranteed by the caller.
         #[cfg(feature = "avx")]
         return start + unsafe { valid_prefix_avx2(tail) };
         #[cfg(not(feature = "avx"))]

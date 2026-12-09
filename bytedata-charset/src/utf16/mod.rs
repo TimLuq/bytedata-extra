@@ -120,6 +120,59 @@ impl Utf16Encoding {
         self.decode_bytes_out(bytes, chars)
     }
 
+    /// Decode as much as possible of a sequence of native UTF-16 code units as UTF-8, appended to `out`.
+    ///
+    /// Returns the number of code units consumed and the number of bytes appended as `(consumed, written)`.
+    /// Only whole characters are consumed. When the first character of `seq` cannot be decoded the result is
+    /// [`Empty`](crate::ExhaustiveDecodeResult::Empty) when `seq` is empty,
+    /// [`Incomplete`](crate::ExhaustiveDecodeResult::Incomplete) when `seq` is only a high surrogate, and
+    /// [`InvalidChar`](crate::ExhaustiveDecodeResult::InvalidChar) with the unpaired surrogate and its length
+    /// in bytes (`2`) otherwise. Everything up to the first such character is decoded, and a following call
+    /// with the remaining input reports it.
+    ///
+    /// Bytes that `out` already holds are kept as they are; only valid UTF-8 is appended.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    #[inline]
+    pub fn decode_native_into_vec(
+        seq: &[u16],
+        out: &mut alloc::vec::Vec<u8>,
+    ) -> crate::result::ExhaustiveDecodeResult<(usize, usize)> {
+        // SAFETY: a `u16` slice is readable as a byte slice of twice the length.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(seq.as_ptr().cast::<u8>(), seq.len() << 1_u8) };
+        let (consumed, written) = match Self::UTF16_NATIVE.decode_bytes_out(bytes, out) {
+            crate::result::ExhaustiveDecodeResult::Decoded(result) => result,
+            crate::result::ExhaustiveDecodeResult::InvalidChar(base, len) => {
+                return crate::result::ExhaustiveDecodeResult::InvalidChar(base, len);
+            }
+            crate::result::ExhaustiveDecodeResult::Incomplete => {
+                return crate::result::ExhaustiveDecodeResult::Incomplete;
+            }
+            crate::result::ExhaustiveDecodeResult::Empty => {
+                return crate::result::ExhaustiveDecodeResult::Empty;
+            }
+        };
+        crate::result::ExhaustiveDecodeResult::Decoded((consumed as usize >> 1_u8, written as usize))
+    }
+
+    /// Decode as much as possible of a UTF-16 byte sequence in this encoding's byte order as UTF-8,
+    /// appended to `out`.
+    ///
+    /// The result is as for [`CharsetDecoding::decode_into`]: the number of bytes consumed and the number
+    /// of bytes appended as `(consumed, written)`. Bytes that `out` already holds are kept as they are;
+    /// only valid UTF-8 is appended.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    #[inline]
+    pub fn decode_bytes_into_vec(
+        self,
+        bytes: &[u8],
+        out: &mut alloc::vec::Vec<u8>,
+    ) -> crate::result::ExhaustiveDecodeResult<(u32, u32)> {
+        self.decode_bytes_out(bytes, out)
+    }
+
     /// [`Utf16Encoding::decode_bytes_into`] for any output buffer.
     #[cfg(feature = "alloc")]
     fn decode_bytes_out<O: crate::out_buf::StrOut + ?Sized>(
@@ -127,17 +180,22 @@ impl Utf16Encoding {
         bytes: &[u8],
         chars: &mut O,
     ) -> crate::result::ExhaustiveDecodeResult<(u32, u32)> {
+        /// The most input bytes consumed by one call, for the output (at most 3 bytes per 2 input bytes)
+        /// to fit in a `u32`.
+        const MAX_INPUT: usize = (u32::MAX as usize / 3) << 1_u8;
         if bytes.is_empty() {
             return crate::result::ExhaustiveDecodeResult::Empty;
         }
         let big_endian = matches!(self.0, CharsetEndian::Big);
+        // SAFETY: the length is at most the length of `bytes`.
+        let input = unsafe { bytes.get_unchecked(..min_usize(bytes.len(), MAX_INPUT)) };
         // every code unit becomes at most 3 bytes of UTF-8, and the scalar code needs 4 bytes of room
-        chars.reserve((bytes.len() >> 1_u8).saturating_mul(3).saturating_add(4));
+        chars.reserve((input.len() >> 1_u8).saturating_mul(3).saturating_add(4));
         // SAFETY: `utf16_to_utf8` only writes complete UTF-8 encoded characters,
         // initializes every byte it reports as written and never reads from `out`.
         let (consumed, written) = unsafe {
             chars.apply_unfilled_uninit(|out| {
-                let result = crate::simd::utf16_to_utf8(bytes, big_endian, out);
+                let result = crate::simd::utf16_to_utf8(input, big_endian, out);
                 (result, result.1)
             })
         };
@@ -390,21 +448,87 @@ impl Utf16Encoding {
         chars: &str,
         target: &mut alloc::vec::Vec<u16>,
     ) -> crate::ExhaustiveEncodeResult<usize> {
-        // UTF-16 never needs more code units than UTF-8 needs bytes
-        target.reserve(chars.len());
-        let spare = target.spare_capacity_mut();
-        // SAFETY: the spare `u16` capacity is also valid as uninitialized bytes of twice the length.
-        let spare = unsafe {
-            core::slice::from_raw_parts_mut(
-                spare.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                spare.len() << 1_u8,
-            )
-        };
-        let (consumed, written) =
-            crate::simd::utf8_to_utf16(chars, cfg!(target_endian = "big"), spare);
-        // SAFETY: `written` bytes, an even number, have been initialized after the current length.
-        unsafe { target.set_len(target.len() + (written >> 1_u8)) };
+        let (consumed, _) = push_units(chars, cfg!(target_endian = "big"), target);
         crate::ExhaustiveEncodeResult::Encoded(consumed)
+    }
+
+    /// Encode as much as possible of the UTF-8 in `utf8` as UTF-16 code units, appended to `units`.
+    ///
+    /// This is the fast path for input that is expected to be UTF-8 but is not known to be valid:
+    /// the input is validated and transcoded with SIMD in blocks that stay in the CPU cache,
+    /// writing straight into the spare capacity of `units`.
+    ///
+    /// Every code unit is stored in the byte order of this encoding, so that the memory of the new
+    /// units is this encoding's byte representation of the text. Use [`Utf16Encoding::UTF16_NATIVE`]
+    /// to get the plain code unit values.
+    ///
+    /// Returns the number of bytes consumed and the number of code units appended as `(consumed, written)`.
+    /// Only whole characters are consumed. When the first character of `utf8` cannot be encoded
+    /// the result is one of:
+    ///
+    /// - [`Empty`](crate::ExhaustiveEncodeResult::Empty) when `utf8` is empty,
+    /// - [`Incomplete`](crate::ExhaustiveEncodeResult::Incomplete) when `utf8` ends in the middle of a character,
+    /// - [`InvalidChar`](crate::ExhaustiveEncodeResult::InvalidChar) with the first byte as a character
+    ///   (in the range `U+0080..=U+00FF`) and the length of the invalid sequence, as given by
+    ///   [`core::str::Utf8Error::error_len`], when `utf8` starts with invalid UTF-8.
+    ///
+    /// Otherwise everything up to the first invalid or incomplete character is encoded, and a following call with the
+    /// remaining input reports the error. At most `u32::MAX` bytes are consumed by one call.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    #[inline]
+    pub fn encode_units_into(
+        self,
+        utf8: &[u8],
+        units: &mut alloc::vec::Vec<u16>,
+    ) -> crate::ExhaustiveEncodeResult<(u32, u32)> {
+        /// Bytes validated before they are transcoded, small enough for the input and the
+        /// (up to twice as large) output to stay in the L1 cache between the two passes.
+        const CHUNK: usize = 8 * 1024;
+        if utf8.is_empty() {
+            return crate::ExhaustiveEncodeResult::Empty;
+        }
+        let big_endian = matches!(self.0, CharsetEndian::Big);
+        // SAFETY: the length is at most the length of `utf8`.
+        let input = unsafe { utf8.get_unchecked(..min_usize(utf8.len(), u32::MAX as usize)) };
+        let start = units.len();
+        let mut consumed = 0;
+        while consumed < input.len() {
+            let end = min_usize(input.len(), consumed + CHUNK);
+            // SAFETY: `consumed < end <= input.len()`.
+            let chunk = unsafe { input.get_unchecked(consumed..end) };
+            // a character cut by the end of the chunk is left for the next chunk, and an error for the next call
+            let valid = crate::utf8::valid_prefix_len(chunk);
+            if valid == 0 {
+                break;
+            }
+            // SAFETY: `valid <= chunk.len()`.
+            let text = unsafe { chunk.get_unchecked(..valid) };
+            // SAFETY: `chunk[..valid]` has been validated as UTF-8.
+            let text = unsafe { core::str::from_utf8_unchecked(text) };
+            let (text_consumed, _) = push_units(text, big_endian, units);
+            debug_assert_eq!(text_consumed, valid, "the room for all units is reserved");
+            consumed += valid;
+        }
+        if consumed == 0 {
+            // SAFETY: the input is not empty, and a character is at most 4 bytes long.
+            let first = unsafe { input.get_unchecked(..min_usize(input.len(), 4)) };
+            return match core::str::from_utf8(first).map_err(|err| err.error_len()) {
+                Err(Some(error_len)) => {
+                    #[expect(clippy::cast_possible_truncation, reason = "at most 3")]
+                    let error_len = error_len as u16;
+                    crate::ExhaustiveEncodeResult::InvalidChar(char::from(utf8[0]), error_len)
+                }
+                Err(None) => crate::ExhaustiveEncodeResult::Incomplete,
+                // only reachable if the validators disagree
+                Ok(_) => crate::ExhaustiveEncodeResult::Empty,
+            };
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the input is limited to u32::MAX bytes"
+        )]
+        crate::ExhaustiveEncodeResult::Encoded((consumed as u32, (units.len() - start) as u32))
     }
 
     /// Encode UTF-16 characters.
@@ -1254,6 +1378,29 @@ const unsafe fn from_latin1_const_raw(latin1: *const u8, utf16: *mut u16, mut le
         return;
     }
 }
+/// Append `chars` as UTF-16 code units in the given byte order to `target`, reserving the room for all of them.
+///
+/// Returns `(consumed, written)` as bytes of `chars` and code units.
+#[cfg(feature = "alloc")]
+#[inline]
+fn push_units(chars: &str, big_endian: bool, target: &mut alloc::vec::Vec<u16>) -> (usize, usize) {
+    // UTF-16 never needs more code units than UTF-8 needs bytes
+    target.reserve(chars.len());
+    let spare = target.spare_capacity_mut();
+    // SAFETY: the spare `u16` capacity is also valid as uninitialized bytes of twice the length.
+    let spare = unsafe {
+        core::slice::from_raw_parts_mut(
+            spare.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+            spare.len() << 1_u8,
+        )
+    };
+    let (consumed, written) = crate::simd::utf8_to_utf16(chars, big_endian, spare);
+    let written = written >> 1_u8;
+    // SAFETY: `written` code units (an even number of bytes) have been initialized after the current length.
+    unsafe { target.set_len(target.len() + written) };
+    (consumed, written)
+}
+
 #[inline]
 const fn min_usize(val0: usize, val1: usize) -> usize {
     if val0 < val1 { val0 } else { val1 }

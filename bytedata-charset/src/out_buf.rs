@@ -125,6 +125,38 @@ impl StrOut for alloc::string::String {
     }
 }
 
+/// UTF-8 appended to a byte vector, which may hold anything before it.
+impl StrOut for alloc::vec::Vec<u8> {
+    #[inline]
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        Self::reserve(self, additional);
+    }
+
+    #[inline]
+    fn push(&mut self, ch: char) {
+        Self::extend_from_slice(self, ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        Self::extend_from_slice(self, text.as_bytes());
+    }
+
+    #[inline]
+    unsafe fn apply_unfilled_uninit<R, F>(&mut self, fun: F) -> R
+    where
+        F: FnOnce(&mut [MaybeUninit<u8>]) -> (R, usize),
+    {
+        // SAFETY: the requirements are forwarded to the caller.
+        unsafe { BytesOut::apply_unfilled_uninit(self, fun) }
+    }
+}
+
 impl BytesOut for bytedata::SharedBytesBuilder {
     #[inline]
     fn len(&self) -> usize {

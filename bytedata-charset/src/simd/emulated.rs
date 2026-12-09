@@ -201,4 +201,24 @@ impl V128 for Emulated {
     unsafe fn swap16(self) -> Self {
         self.map16(u16::swap_bytes)
     }
+    unsafe fn add16(self, other: Self) -> Self {
+        let other = other.lanes();
+        let mut lanes = self.lanes();
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            *lane = lane.wrapping_add(other[i]);
+        }
+        Self::from_lanes(lanes)
+    }
+    unsafe fn store_widened(self, out: *mut u8, big_endian: bool) {
+        for (i, &byte) in self.0.iter().enumerate() {
+            let unit = u16::from(byte);
+            let bytes = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            // SAFETY: the caller guarantees 32 writable bytes.
+            unsafe { out.add(2 * i).cast::<[u8; 2]>().write(bytes) };
+        }
+    }
 }

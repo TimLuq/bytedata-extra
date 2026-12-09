@@ -113,3 +113,23 @@ pub(super) static COMPACT_16: [Shuffle; 256] = {
     }
     out
 };
+
+/// Compacts the selected bytes of the first 8 to the front. Indexed by a bit mask with bit `j` set to keep byte `j`.
+/// Or-ing every index with 8 compacts the last 8 bytes instead, as the padding stays `0xFF`.
+pub(super) static COMPACT_8: [Shuffle; 256] = {
+    let mut out = [Shuffle { bytes: [PAD; 16] }; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let mut len = 0;
+        let mut j = 0;
+        while j < 8 {
+            if mask & (1 << j) != 0 {
+                out[mask].bytes[len] = j as u8;
+                len += 1;
+            }
+            j += 1;
+        }
+        mask += 1;
+    }
+    out
+};

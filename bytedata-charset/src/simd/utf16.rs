@@ -4,10 +4,10 @@
 //! expanded to all its possible encodings in parallel, the right one is selected per lane, and a
 //! precomputed shuffle compacts the lanes into the variable length output.
 //!
-//! - UTF-16 to UTF-8 handles 8 code units at a time. Blocks without surrogates are fully vectorized;
-//!   blocks containing surrogates fall back to the scalar implementation.
-//! - UTF-8 to UTF-16 handles 16 bytes at a time. Blocks with only 1 to 3 byte sequences are fully
-//!   vectorized; blocks containing 4-byte sequences fall back to the scalar implementation.
+//! - UTF-16 to UTF-8 handles 8 code units at a time. Blocks with paired surrogates are vectorized as well;
+//!   only blocks with lone surrogates fall back to the scalar implementation.
+//! - UTF-8 to UTF-16 handles 16 bytes at a time, and runs of ASCII 64 bytes at a time. Every block is
+//!   fully vectorized, with 4-byte sequences becoming surrogate pairs.
 
 use core::mem::MaybeUninit;
 
@@ -85,6 +85,80 @@ unsafe fn store_utf8_2byte8<V: V128>(units: V, ascii: V, ascii_bits: u8, out: *m
     let shuffle = &UTF8_FROM_2[usize::from(ascii_bits)];
     V::lookup16(pairs, V::load(shuffle.bytes.as_ptr())).store(out);
     16 - ascii_bits.count_ones() as usize
+}
+
+/// Encode 8 code units in native `u16` lanes that include surrogates as UTF-8 at `out`, given the lane mask of
+/// the surrogates. Every high surrogate must be followed by a low surrogate and every low surrogate preceded
+/// by a high surrogate, except that a high surrogate in the last lane is left for the next block.
+///
+/// The 4 bytes of a pair are split over its lanes: the high surrogate gets the first two
+/// and the low surrogate the last two, so that every lane produces 1 to 3 bytes.
+///
+/// Returns the number of input bytes consumed (16, or 14 when the last lane is left)
+/// and of bytes produced, or `None` when the surrogates are not paired. Up to 32 bytes may be written.
+#[inline(always)]
+pub(super) unsafe fn store_utf8_pairs8<V: V128>(
+    units: V,
+    surrogates: V,
+    out: *mut u8,
+) -> Option<(usize, usize)> {
+    let high = units.and(V::splat16(0xFC00)).eq16(V::splat16(0xD800));
+    let low = high.and_not(surrogates);
+    let high_bits = high.mask16();
+    let low_bits = low.mask16();
+    let split = high_bits & 0x80 != 0;
+    if low_bits != (high_bits & 0x7F) << 1 {
+        return None;
+    }
+    let ascii = units.lt16(0x80);
+    let two = units.lt16(0x800);
+    let ascii_bits = ascii.mask16();
+    let short_bits = two.mask16() | high_bits | low_bits;
+
+    let last = units.and(V::splat16(0x3F)).or(V::splat16(0x80));
+    let lead2 = units.shr16::<6>().or(V::splat16(0xC0));
+    let lead3 = units.shr16::<12>().or(V::splat16(0xE0));
+    let middle3 = units
+        .shr16::<6>()
+        .and(V::splat16(0x3F))
+        .or(V::splat16(0x80));
+    // the high surrogate: `cp >> 10` is its low 10 bits plus `0x40`, giving `0xF0 | cp >> 18`
+    // and `0x80 | (cp >> 12) & 0x3F`
+    let plane = units.and(V::splat16(0x3FF)).add16(V::splat16(0x40));
+    let pair0 = plane.shr16::<8>().or(V::splat16(0xF0));
+    let pair1 = plane
+        .shr16::<2>()
+        .and(V::splat16(0x3F))
+        .or(V::splat16(0x80));
+    // the low surrogate: `0x80 | (cp >> 6) & 0x3F` takes 2 bits from the high surrogate in the lane before
+    let before = units.prev2(V::zero());
+    let pair2 = before
+        .and(V::splat16(0x03))
+        .shl16::<4>()
+        .or(units.shr16::<6>().and(V::splat16(0x0F)))
+        .or(V::splat16(0x80));
+
+    let first = ascii.select(
+        units,
+        two.select(lead2, high.select(pair0, low.select(pair2, lead3))),
+    );
+    let second = two.or(low).select(last, high.select(pair1, middle3));
+    let bytes01 = first.or(second.shl16::<8>());
+    // `u32` lanes `[b0, b1, b2, 0]`, of which the shuffles take the length of the lane
+    let group0 = V::zip_lo16(bytes01, last);
+    let group1 = V::zip_hi16(bytes01, last);
+    let longer1 = !ascii_bits;
+    let longer2 = !short_bits;
+    let idx0 =
+        usize::from(SPREAD_4[usize::from(longer1 & 0xF)] + SPREAD_4[usize::from(longer2 & 0xF)]);
+    let idx1 =
+        usize::from(SPREAD_4[usize::from(longer1 >> 4)] + SPREAD_4[usize::from(longer2 >> 4)]);
+    V::lookup16(group0, V::load(UTF8_FROM_3[idx0].bytes.as_ptr())).store(out);
+    let len0 = usize::from(UTF8_FROM_3_LEN[idx0]);
+    V::lookup16(group1, V::load(UTF8_FROM_3[idx1].bytes.as_ptr())).store(out.add(len0));
+    let len = len0 + usize::from(UTF8_FROM_3_LEN[idx1]);
+    // a high surrogate in the last lane produced 2 bytes at the end, which are dropped
+    Some(if split { (14, len - 2) } else { (16, len) })
 }
 
 /// Read a UTF-16 code unit at byte offset `at`.
@@ -181,6 +255,37 @@ unsafe fn utf16_to_utf8_scalar_inner<const BIG: bool>(
     (i, w, true)
 }
 
+/// Transcode the 64 input bytes at `i` (and, as pairs can be cut by the blocks, up to 14 more)
+/// 8 code units at a time, for blocks that may include surrogates.
+///
+/// Returns the new `i` and `w`, and whether a lone surrogate was found.
+#[inline(always)]
+unsafe fn utf16_to_utf8_pairs_group<V: V128>(
+    ptr: *const u8,
+    big_endian: bool,
+    mut i: usize,
+    out: *mut u8,
+    mut w: usize,
+    cap: usize,
+) -> (usize, usize, bool) {
+    let end = i + 64 - 16;
+    while i <= end && cap - w >= 32 {
+        let mut units = V::load(ptr.add(i));
+        if big_endian {
+            units = units.swap16();
+        }
+        // every block takes the path that handles all lanes, as text with surrogates
+        // tends to mix them with all other kinds of characters
+        let surrogates = units.and(V::splat16(0xF800)).eq16(V::splat16(0xD800));
+        let Some((consumed, written)) = store_utf8_pairs8(units, surrogates, out.add(w)) else {
+            return (i, w, true);
+        };
+        i += consumed;
+        w += written;
+    }
+    (i, w, false)
+}
+
 /// Vectorized UTF-16 to UTF-8 transcoding, see [`utf16_to_utf8`]. May stop early, leaving the rest to the scalar code.
 #[inline(always)]
 pub(super) unsafe fn utf16_to_utf8_generic<V: V128>(
@@ -244,6 +349,13 @@ pub(super) unsafe fn utf16_to_utf8_generic<V: V128>(
                 i += 64;
                 continue;
             }
+            // surrogates: 8 code units at a time through the group, instead of checking it again
+            // after every block (a pair cut by the end of a block makes the blocks shift)
+            let lone;
+            (i, w, lone) = utf16_to_utf8_pairs_group::<V>(ptr, big_endian, i, out, w, cap);
+            if !lone {
+                continue;
+            }
         }
         let mut units = V::load(ptr.add(i));
         if big_endian {
@@ -262,12 +374,18 @@ pub(super) unsafe fn utf16_to_utf8_generic<V: V128>(
                 continue;
             }
         }
-        if units.and(surrogate_mask).eq16(surrogate).mask16() == 0 {
+        let surrogates = units.and(surrogate_mask).eq16(surrogate);
+        if surrogates.mask16() == 0 {
             w += store_utf8_bmp8(units, out.add(w));
             i += 16;
             continue;
         }
-        // surrogates: continue with the scalar code for a while
+        if let Some((consumed, written)) = store_utf8_pairs8(units, surrogates, out.add(w)) {
+            i += consumed;
+            w += written;
+            continue;
+        }
+        // a lone surrogate, or a pair split by the block: continue with the scalar code for a while
         let (consumed, written, done) = utf16_to_utf8_scalar(
             input.get_unchecked(i..),
             big_endian,
@@ -305,15 +423,32 @@ pub(crate) fn utf16_to_utf8(
     )]
     let (mut consumed, mut written) = (0, 0);
 
+    #[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+    if input.len() >= 64 && super::utf16_avx512::has_avx512vbmi2() {
+        // SAFETY: the features have been detected, and `out` is valid for `cap` bytes.
+        (consumed, written) =
+            unsafe { super::utf16_avx512::utf16_to_utf8_avx512(input, big_endian, out, cap) };
+    }
+
     #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "avx"))]
-    if input.len() >= 16 && is_x86_feature_detected!("avx2") {
+    if input.len() - consumed >= 16 && is_x86_feature_detected!("avx2") {
         /// AVX2 instantiation.
         #[target_feature(enable = "avx2")]
         unsafe fn run(input: &[u8], big_endian: bool, out: *mut u8, cap: usize) -> (usize, usize) {
             utf16_to_utf8_generic::<super::x86::Sse>(input, big_endian, out, cap)
         }
-        // SAFETY: avx2 has been detected, and `out` is valid for `cap` bytes.
-        (consumed, written) = unsafe { run(input, big_endian, out, cap) };
+        // SAFETY: avx2 has been detected, `consumed <= input.len()`,
+        // and `out` is valid for `cap - written` more bytes.
+        let (more_consumed, more_written) = unsafe {
+            run(
+                input.get_unchecked(consumed..),
+                big_endian,
+                out.add(written),
+                cap - written,
+            )
+        };
+        consumed += more_consumed;
+        written += more_written;
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -417,7 +552,193 @@ unsafe fn utf8_to_utf16_scalar_inner<const BIG: bool>(
     (i, w)
 }
 
+/// The code units of 8 byte positions as `u16` lanes, given the bytes and the next two bytes of every
+/// position zero-extended to `u16`, and lane masks of the leads of 2-byte and of 3- or 4-byte sequences.
+///
+/// The lanes of the leads of 1 to 3 byte sequences get their code units, the other lanes are unspecified.
+#[inline(always)]
+unsafe fn units_3byte<V: V128>(byte: V, next1: V, next2: V, is2: V, is3: V) -> V {
+    let low6 = V::splat16(0x3F);
+    let two = byte.and(V::splat16(0x1F)).shl16::<6>().or(next1.and(low6));
+    let three = byte
+        .and(V::splat16(0x0F))
+        .shl16::<12>()
+        .or(next1.and(low6).shl16::<6>())
+        .or(next2.and(low6));
+    is3.select(three, is2.select(two, byte))
+}
+
+/// Like [`units_3byte`], with the lane masks `[is2, is3, is4, is_low]`: `is4` for the leads of 4-byte sequences,
+/// which get their high surrogates, and `is_low` for the bytes after them, which get the low surrogates.
+/// `is3` may include the leads of 4-byte sequences.
+#[inline(always)]
+unsafe fn units_4byte<V: V128>(byte: V, next1: V, next2: V, [is2, is3, is4, is_low]: [V; 4]) -> V {
+    let low6 = V::splat16(0x3F);
+    let base = units_3byte(byte, next1, next2, is2, is3);
+    // `0xD800 | ((cp - 0x1_0000) >> 10)`, which is `0xD7C0 + (cp >> 10)` for every 4-byte sequence
+    let high = byte
+        .and(V::splat16(0x07))
+        .shl16::<8>()
+        .or(next1.and(low6).shl16::<2>())
+        .or(next2.shr16::<4>().and(V::splat16(0x03)))
+        .add16(V::splat16(0xD7C0));
+    // `0xDC00 | (cp & 0x3FF)`, from the two bytes after the first continuation byte
+    let low = next1
+        .and(V::splat16(0x0F))
+        .shl16::<6>()
+        .or(next2.and(low6))
+        .or(V::splat16(0xDC00));
+    is4.select(high, is_low.select(low, base))
+}
+
+/// The structure of a block of 16 bytes of valid UTF-8 that starts on a character boundary.
+pub(super) struct Utf8Block<V> {
+    /// Lane mask of the leads of 2-byte sequences.
+    pub(super) lead2: V,
+    /// Lane mask of the leads of 3- and 4-byte sequences.
+    pub(super) lead3_plus: V,
+    /// Lane mask of the leads of 4-byte sequences.
+    pub(super) lead4: V,
+    /// Bit mask of the leads of 4-byte sequences.
+    pub(super) lead4_bits: u16,
+    /// Bit mask of the positions that produce a UTF-16 code unit: the leads of the sequences that end in the block,
+    /// and the first continuation byte of a 4-byte sequence for its low surrogate.
+    pub(super) keep: u16,
+    /// The number of bytes up to the first sequence that continues into the next block, at least 13.
+    pub(super) end: u32,
+}
+
+impl<V: V128> Utf8Block<V> {
+    #[inline(always)]
+    pub(super) unsafe fn new(bytes: V) -> Self {
+        let lead2_plus = bytes.ge8(0xC0);
+        let lead3_plus = bytes.ge8(0xE0);
+        let lead4 = bytes.ge8(0xF0);
+        let lead2 = lead3_plus.and_not(lead2_plus);
+        let lead2_plus_bits = lead2_plus.high_bits();
+        let lead3_plus_bits = lead3_plus.high_bits();
+        let lead4_bits = lead4.high_bits();
+        let continuation = bytes.high_bits() & !lead2_plus_bits;
+        // leave a sequence that continues into the next block for the next iteration
+        let straddling =
+            (lead2_plus_bits & 0x8000) | (lead3_plus_bits & 0x4000) | (lead4_bits & 0x2000);
+        let end = if straddling == 0 {
+            16
+        } else {
+            straddling.trailing_zeros()
+        };
+        #[expect(clippy::cast_possible_truncation)]
+        let keep = (!continuation | (lead4_bits << 1)) & (((1_u32 << end) - 1) as u16);
+        Self {
+            lead2,
+            lead3_plus,
+            lead4,
+            lead4_bits,
+            keep,
+            end,
+        }
+    }
+}
+
+/// The code units of the 16 byte positions of `bytes` as two vectors of `u16` lanes, given lane masks of the leads
+/// of 2-byte sequences, of 3- or 4-byte sequences, and of 4-byte sequences. `HAS4` must be set when there are any of the latter.
+///
+/// See [`units_3byte`] and [`units_4byte`] for the lanes that are specified.
+#[inline(always)]
+pub(super) unsafe fn block_units<V: V128, const HAS4: bool>(
+    bytes: V,
+    lead2: V,
+    lead3_plus: V,
+    lead4: V,
+) -> (V, V) {
+    let zero = V::zero();
+    let next1 = bytes.next1();
+    let next2 = bytes.next2();
+    if HAS4 {
+        let low = lead4.prev1(zero);
+        (
+            units_4byte(
+                V::zip_lo8(bytes, zero),
+                V::zip_lo8(next1, zero),
+                V::zip_lo8(next2, zero),
+                [
+                    V::zip_lo8(lead2, lead2),
+                    V::zip_lo8(lead3_plus, lead3_plus),
+                    V::zip_lo8(lead4, lead4),
+                    V::zip_lo8(low, low),
+                ],
+            ),
+            units_4byte(
+                V::zip_hi8(bytes, zero),
+                V::zip_hi8(next1, zero),
+                V::zip_hi8(next2, zero),
+                [
+                    V::zip_hi8(lead2, lead2),
+                    V::zip_hi8(lead3_plus, lead3_plus),
+                    V::zip_hi8(lead4, lead4),
+                    V::zip_hi8(low, low),
+                ],
+            ),
+        )
+    } else {
+        (
+            units_3byte(
+                V::zip_lo8(bytes, zero),
+                V::zip_lo8(next1, zero),
+                V::zip_lo8(next2, zero),
+                V::zip_lo8(lead2, lead2),
+                V::zip_lo8(lead3_plus, lead3_plus),
+            ),
+            units_3byte(
+                V::zip_hi8(bytes, zero),
+                V::zip_hi8(next1, zero),
+                V::zip_hi8(next2, zero),
+                V::zip_hi8(lead2, lead2),
+                V::zip_hi8(lead3_plus, lead3_plus),
+            ),
+        )
+    }
+}
+
+/// Store the `u16` lanes of `units0` and `units1` whose bits are set in `keep`, in order and in the given
+/// byte order, at `out`. Returns the number of bytes produced. Up to 32 bytes are written.
+#[inline(always)]
+unsafe fn store_compacted<V: V128>(
+    units0: V,
+    units1: V,
+    keep: u16,
+    big_endian: bool,
+    out: *mut u8,
+) -> usize {
+    #[expect(clippy::cast_possible_truncation)]
+    let (keep0, keep1) = (keep as u8, (keep >> 8) as u8);
+    let mut compact0 = V::lookup16(
+        units0,
+        V::load(COMPACT_16[usize::from(keep0)].bytes.as_ptr()),
+    );
+    let mut compact1 = V::lookup16(
+        units1,
+        V::load(COMPACT_16[usize::from(keep1)].bytes.as_ptr()),
+    );
+    if big_endian {
+        compact0 = compact0.swap16();
+        compact1 = compact1.swap16();
+    }
+    compact0.store(out);
+    let len0 = 2 * keep0.count_ones() as usize;
+    compact1.store(out.add(len0));
+    len0 + 2 * keep1.count_ones() as usize
+}
+
 /// Vectorized UTF-8 to UTF-16 transcoding, see [`utf8_to_utf16`]. May stop early, leaving the rest to the scalar code.
+///
+/// The input must be valid UTF-8. Every block of 16 bytes is handled by vector code:
+///
+/// - ASCII is zero-extended, 64 bytes at a time when the following blocks are ASCII as well;
+/// - otherwise every byte position gets a `u16` lane computed from the byte and the two bytes after it.
+///   A lead byte of a 1 to 3 byte sequence gets its code unit, the lead byte of a 4-byte sequence the high
+///   surrogate and the byte after it the low surrogate. The other lanes are dropped by a compacting shuffle.
+///   A sequence that continues into the next block is left for the next iteration.
 #[inline(always)]
 pub(super) unsafe fn utf8_to_utf16_generic<V: V128>(
     input: &[u8],
@@ -429,99 +750,45 @@ pub(super) unsafe fn utf8_to_utf16_generic<V: V128>(
     let len = input.len();
     let mut i = 0;
     let mut w = 0;
-    let zero = V::zero();
     while i + 16 <= len && cap - w >= 32 {
         let bytes = V::load(ptr.add(i));
         if !bytes.any_high_bit() {
-            let mut first = V::zip_lo8(bytes, zero);
-            let mut second = V::zip_hi8(bytes, zero);
-            if big_endian {
-                first = first.swap16();
-                second = second.swap16();
+            // ASCII tends to come in runs: try the following 48 bytes as well, with a single branch
+            if i + 64 <= len && cap - w >= 128 {
+                let bytes1 = V::load(ptr.add(i + 16));
+                let bytes2 = V::load(ptr.add(i + 32));
+                let bytes3 = V::load(ptr.add(i + 48));
+                if !bytes1.or(bytes2).or(bytes3).any_high_bit() {
+                    bytes.store_widened(out.add(w), big_endian);
+                    bytes1.store_widened(out.add(w + 32), big_endian);
+                    bytes2.store_widened(out.add(w + 64), big_endian);
+                    bytes3.store_widened(out.add(w + 96), big_endian);
+                    i += 64;
+                    w += 128;
+                    continue;
+                }
             }
-            first.store(out.add(w));
-            second.store(out.add(w + 16));
+            bytes.store_widened(out.add(w), big_endian);
             i += 16;
             w += 32;
             continue;
         }
-        let lead3 = bytes.ge8(0xE0);
-        if bytes.ge8(0xF0).high_bits() != 0 {
-            // 4-byte sequences: continue with the scalar code for a while
-            let (consumed, written) = utf8_to_utf16_scalar(
-                input.get_unchecked(i..),
-                big_endian,
-                out.add(w),
-                cap - w,
-                SCALAR_RUN,
-            );
-            i += consumed;
-            w += written;
-            if consumed < SCALAR_RUN && i < len {
-                break;
-            }
-            continue;
-        }
-        let lead2 = lead3.and_not(bytes.ge8(0xC0));
-        let continuation = bytes.and(V::splat8(0xC0)).eq8(V::splat8(0x80)).high_bits();
-        let lead2_bits = lead2.high_bits();
-        let lead3_bits = lead3.high_bits();
-        // leave a sequence that continues into the next block for the next iteration
-        let end: u32 = if (lead2_bits | lead3_bits) & 0x8000 != 0 {
-            15
-        } else if lead3_bits & 0x4000 != 0 {
-            14
+        let Utf8Block {
+            lead2,
+            lead3_plus,
+            lead4,
+            lead4_bits,
+            keep,
+            end,
+        } = Utf8Block::new(bytes);
+        // separate stores in both branches keep the code for 4-byte sequences from being speculated
+        if lead4_bits == 0 {
+            let (units0, units1) = block_units::<V, false>(bytes, lead2, lead3_plus, lead4);
+            w += store_compacted(units0, units1, keep, big_endian, out.add(w));
         } else {
-            16
-        };
-        #[expect(clippy::cast_possible_truncation)]
-        let keep = !continuation & (((1_u32 << end) - 1) as u16);
-
-        let next1 = bytes.next1();
-        let next2 = bytes.next2();
-        let low6 = V::splat16(0x3F);
-        // one half (8 positions) at a time, as `u16` lanes
-        let half = |byte: V, n1: V, n2: V, is2: V, is3: V| -> V {
-            let two = byte.and(V::splat16(0x1F)).shl16::<6>().or(n1.and(low6));
-            let three = byte
-                .and(V::splat16(0x0F))
-                .shl16::<12>()
-                .or(n1.and(low6).shl16::<6>())
-                .or(n2.and(low6));
-            is3.select(three, is2.select(two, byte))
-        };
-        let units0 = half(
-            V::zip_lo8(bytes, zero),
-            V::zip_lo8(next1, zero),
-            V::zip_lo8(next2, zero),
-            V::zip_lo8(lead2, lead2),
-            V::zip_lo8(lead3, lead3),
-        );
-        let units1 = half(
-            V::zip_hi8(bytes, zero),
-            V::zip_hi8(next1, zero),
-            V::zip_hi8(next2, zero),
-            V::zip_hi8(lead2, lead2),
-            V::zip_hi8(lead3, lead3),
-        );
-        #[expect(clippy::cast_possible_truncation)]
-        let (keep0, keep1) = (keep as u8, (keep >> 8) as u8);
-        let mut compact0 = V::lookup16(
-            units0,
-            V::load(COMPACT_16[usize::from(keep0)].bytes.as_ptr()),
-        );
-        let mut compact1 = V::lookup16(
-            units1,
-            V::load(COMPACT_16[usize::from(keep1)].bytes.as_ptr()),
-        );
-        if big_endian {
-            compact0 = compact0.swap16();
-            compact1 = compact1.swap16();
+            let (units0, units1) = block_units::<V, true>(bytes, lead2, lead3_plus, lead4);
+            w += store_compacted(units0, units1, keep, big_endian, out.add(w));
         }
-        compact0.store(out.add(w));
-        w += 2 * keep0.count_ones() as usize;
-        compact1.store(out.add(w));
-        w += 2 * keep1.count_ones() as usize;
         i += end as usize;
     }
     (i, w)

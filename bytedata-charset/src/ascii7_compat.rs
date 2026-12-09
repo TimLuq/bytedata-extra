@@ -21,6 +21,8 @@ pub struct AsciiCompatible {
     name: &'static str,
     /// Tables for decoding.
     tables: crate::simd::SingleByteTables,
+    /// Tables for encoding with SIMD.
+    encode_tables: crate::simd::SingleByteEncodeTables,
     /// Table for encoding.
     reverse: ReverseMap,
 }
@@ -173,6 +175,7 @@ impl AsciiCompatible {
             chars,
             name,
             tables: crate::simd::SingleByteTables::new(chars),
+            encode_tables: crate::simd::SingleByteEncodeTables::new(chars),
             reverse: ReverseMap::new(chars),
         }
     }
@@ -289,7 +292,7 @@ impl AsciiCompatible {
         // SAFETY: `encode_slice` initializes every byte it reports as written and never reads from `out`.
         let (consumed, written) = unsafe {
             bytes.apply_unfilled_uninit(|out| {
-                let result = self.encode_slice(chars.as_bytes(), out);
+                let result = self.encode_slice(chars, out);
                 (result, result.1)
             })
         };
@@ -309,17 +312,65 @@ impl AsciiCompatible {
         crate::ExhaustiveEncodeResult::Encoded((consumed as u32, written as u32))
     }
 
-    /// Encode the valid UTF-8 `input` into `out` until a character can not be encoded or `out` is full.
+    /// Encode `input` into `out` until a character can not be encoded or `out` is full.
     /// Returns `(consumed, written)`.
     #[cfg(feature = "alloc")]
-    fn encode_slice(&self, input: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) -> (usize, usize) {
+    fn encode_slice(&self, input: &str, out: &mut [core::mem::MaybeUninit<u8>]) -> (usize, usize) {
+        /// Bytes encoded by the scalar code before trying the SIMD code again
+        /// after it has stopped, as the characters it leaves tend to come together.
+        const SCALAR_RUN: usize = 32;
+        let mut consumed = 0;
+        let mut written = 0;
+        loop {
+            // SAFETY: `consumed` is on a character boundary of `input`.
+            let simd_input = unsafe { input.get_unchecked(consumed..) };
+            // SAFETY: `written <= out.len()`.
+            let simd_out = unsafe { out.get_unchecked_mut(written..) };
+            let find = |cp: u32| self.reverse.find(cp, self.chars);
+            let limit = match crate::simd::encode_single_byte(
+                &self.encode_tables,
+                simd_input,
+                simd_out,
+                &find,
+            ) {
+                Some((simd_consumed, simd_written)) => {
+                    consumed += simd_consumed;
+                    written += simd_written;
+                    SCALAR_RUN
+                }
+                None => usize::MAX,
+            };
+            // SAFETY: `consumed <= input.len()`.
+            let rest = unsafe { input.as_bytes().get_unchecked(consumed..) };
+            // SAFETY: `written <= out.len()`.
+            let out_rest = unsafe { out.get_unchecked_mut(written..) };
+            let (scalar_consumed, scalar_written) = self.encode_scalar(rest, out_rest, limit);
+            consumed += scalar_consumed;
+            written += scalar_written;
+            if scalar_consumed < limit {
+                // the end of the input or the output, or a character that can not be encoded
+                return (consumed, written);
+            }
+        }
+    }
+
+    /// Encode the valid UTF-8 `input`, starting on a character boundary, into `out`
+    /// until at least `limit` bytes are consumed, a character can not be encoded or `out` is full.
+    /// Returns `(consumed, written)`.
+    #[cfg(feature = "alloc")]
+    fn encode_scalar(
+        &self,
+        input: &[u8],
+        out: &mut [core::mem::MaybeUninit<u8>],
+        limit: usize,
+    ) -> (usize, usize) {
         let cap = out.len();
         let out = out.as_mut_ptr().cast::<u8>();
         let len = input.len();
         let ptr = input.as_ptr();
         let mut consumed = 0;
         let mut written = 0;
-        while consumed < len && written < cap {
+        while consumed < len && written < cap && consumed < limit {
             // SAFETY: `consumed < len`.
             let first = unsafe { *ptr.wrapping_add(consumed) };
             if first < 0x80 {

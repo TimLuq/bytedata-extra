@@ -2,6 +2,10 @@
 //!
 //! The generic algorithms are only instantiated with [`Sse`] inside functions that enable AVX2
 //! (which implies all of the SSE extensions used here) after runtime detection.
+//! Operations that produce more than 128 bits, such as [`V128::store_widened`], use AVX2 directly.
+//!
+//! [`SseVbmi`] additionally uses AVX-512 VBMI for [`V128::lookup128`], and is only instantiated inside
+//! functions that enable it (with AVX-512F, AVX-512BW and AVX2) after runtime detection.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as arch;
@@ -9,27 +13,44 @@ use core::arch::x86 as arch;
 use core::arch::x86_64 as arch;
 
 use arch::{
-    __m128i, _mm_alignr_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16,
-    _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_packs_epi16, _mm_packus_epi16,
-    _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_slli_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_storeu_si128, _mm_subs_epu8,
-    _mm_subs_epu16, _mm_testz_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_xor_si128,
+    __m128i, __m256i, _mm_add_epi16, _mm_alignr_epi8, _mm_and_si128, _mm_andnot_si128,
+    _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+    _mm_packs_epi16, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_srli_si128,
+    _mm_storeu_si128, _mm_subs_epu8, _mm_subs_epu16, _mm_testz_si128, _mm_unpackhi_epi8,
+    _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_xor_si128, _mm256_cvtepu8_epi16,
+    _mm256_slli_epi16, _mm256_storeu_si256,
 };
 
 use super::V128;
 
-/// An SSE register.
+/// An SSE register, with `VBMI` set when AVX-512 VBMI may be used.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct Sse(__m128i);
+pub(crate) struct SseImpl<const VBMI: bool>(__m128i);
+
+/// An SSE register for use where AVX2 is enabled.
+pub(crate) type Sse = SseImpl<false>;
+
+/// An SSE register for use where AVX-512 VBMI (and AVX-512F, AVX-512BW and AVX2) is enabled.
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+pub(crate) type SseVbmi = SseImpl<true>;
+
+/// Cached runtime detection of everything [`SseVbmi`] requires.
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+#[inline]
+pub(crate) fn has_avx512vbmi() -> bool {
+    is_x86_feature_detected!("avx512vbmi")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx2")
+}
 
 #[expect(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_possible_truncation
 )]
-impl V128 for Sse {
+impl<const VBMI: bool> V128 for SseImpl<VBMI> {
     #[inline(always)]
     unsafe fn load(ptr: *const u8) -> Self {
         Self(_mm_loadu_si128(ptr.cast::<__m128i>()))
@@ -93,6 +114,24 @@ impl V128 for Sse {
     unsafe fn lookup16(table: Self, idx: Self) -> Self {
         // `pshufb` yields zero for indices with the high bit set, such as `0xFF`
         Self(_mm_shuffle_epi8(table.0, idx.0))
+    }
+    #[inline(always)]
+    unsafe fn lookup128(tables: &[Self; 8], idx: Self) -> Self {
+        #[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+        if VBMI {
+            use arch::{
+                __m512i, _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_loadu_si512,
+                _mm512_permutex2var_epi8,
+            };
+            // the 8 tables are 128 contiguous bytes: a single `vpermi2b` over two registers, using the
+            // low 7 bits of each index; the upper lanes of the index register are don't-cares
+            let at = tables.as_ptr().cast::<__m512i>();
+            let first = _mm512_loadu_si512(at);
+            let second = _mm512_loadu_si512(at.add(1));
+            let found = _mm512_permutex2var_epi8(first, _mm512_castsi128_si512(idx.0), second);
+            return Self(_mm512_castsi512_si128(found));
+        }
+        super::lookup128_nibbles(tables, idx)
     }
     #[inline(always)]
     unsafe fn prev1(self, prev: Self) -> Self {
@@ -161,5 +200,21 @@ impl V128 for Sse {
     unsafe fn swap16(self) -> Self {
         let order = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
         Self(_mm_shuffle_epi8(self.0, order))
+    }
+    #[inline(always)]
+    unsafe fn add16(self, other: Self) -> Self {
+        Self(_mm_add_epi16(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn store_widened(self, out: *mut u8, big_endian: bool) {
+        // a single 256-bit `vpmovzxbw` and store, as this type is only used where AVX2 is enabled
+        let wide = _mm256_cvtepu8_epi16(self.0);
+        // a zero-extended byte shifted into the high half is its big-endian representation
+        let wide = if big_endian {
+            _mm256_slli_epi16::<8>(wide)
+        } else {
+            wide
+        };
+        _mm256_storeu_si256(out.cast::<__m256i>(), wide);
     }
 }

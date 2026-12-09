@@ -121,6 +121,10 @@ macro_rules! with_backends {
         if is_x86_feature_detected!("avx2") {
             $fun::<super::x86::Sse>("sse");
         }
+        #[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+        if super::x86::has_avx512vbmi() {
+            $fun::<super::x86::SseVbmi>("sse+vbmi");
+        }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         $fun::<super::aarch64::Neon>("neon");
     }};
@@ -235,6 +239,26 @@ fn x86_primitives_match_emulation() {
             ];
             for (name, sse, emulated) in checks {
                 assert_eq!(sse, emulated, "{name} for {a:02X?} {b:02X?}");
+            }
+            assert_eq!(get(sa.add16(sb)), ea.add16(eb).0, "add16");
+            #[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+            if super::x86::has_avx512vbmi() {
+                use super::x86::SseVbmi;
+                let vbmi_tables = sse_tables.map(|t| SseVbmi::load(get(t).as_ptr()));
+                let found = SseVbmi::lookup128(&vbmi_tables, SseVbmi::load(idx128.0.as_ptr()));
+                let mut out = [0; 16];
+                found.store(out.as_mut_ptr());
+                assert_eq!(
+                    out,
+                    Emulated::lookup128(&tables, idx128).0,
+                    "vbmi lookup128"
+                );
+            }
+            for big_endian in [false, true] {
+                let (mut sse, mut emulated) = ([0_u8; 32], [0_u8; 32]);
+                sa.store_widened(sse.as_mut_ptr(), big_endian);
+                ea.store_widened(emulated.as_mut_ptr(), big_endian);
+                assert_eq!(sse, emulated, "store_widened {big_endian} for {a:02X?}");
             }
             assert_eq!(sa.high_bits(), ea.high_bits(), "high_bits");
             assert_eq!(sa.any_high_bit(), ea.any_high_bit(), "any_high_bit");
@@ -394,6 +418,45 @@ fn utf8_validation_avx2() {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+#[test]
+fn utf8_validation_avx512bw() {
+    if !super::utf8_x86::has_avx512bw() {
+        return;
+    }
+    check_groups("avx512bw", |bytes| unsafe {
+        super::utf8_x86::valid_prefix_avx512bw(bytes)
+    });
+    let mut rng = Rng(0xFEED_0512);
+    for round in 0..5_000 {
+        let mut bytes = Vec::new();
+        for _ in 0..=rng.below(8) {
+            bytes.extend_from_slice(rng.text().as_bytes());
+            if round % 2 == 0 {
+                // runs of ASCII that fill whole groups, between non-ASCII text
+                bytes.extend(core::iter::repeat_n(b'x', rng.below(300)));
+            }
+        }
+        if !bytes.is_empty() && rng.below(2) == 0 {
+            let at = rng.below(bytes.len());
+            bytes[at] = rng.next() as u8;
+        }
+        if round % 3 == 0 {
+            bytes.truncate(rng.below(bytes.len() + 1));
+        }
+        let start = unsafe { super::utf8_x86::valid_prefix_avx512bw(&bytes) };
+        let valid = match core::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(err) => err.valid_up_to(),
+        };
+        assert!(start <= valid && core::str::from_utf8(&bytes[..start]).is_ok());
+        assert!(
+            valid - start < 4 + 64 || valid == bytes.len() && start + 64 + 4 > valid,
+            "start {start} far before {valid}"
+        );
+    }
+}
+
 /// The full transcoding: the generic code followed by the scalar code, as the dispatch functions do.
 fn utf16_to_utf8_with<V: V128>(input: &[u8], big_endian: bool, cap: usize) -> (usize, Vec<u8>) {
     let mut out = uninit(cap);
@@ -543,6 +606,136 @@ fn utf16_to_utf8_latin_blocks() {
 }
 
 #[test]
+fn utf16_to_utf8_pairs() {
+    fn run<V: V128>(name: &str) {
+        let mut rng = Rng(0x5A1F_D83D);
+        for round in 0..4_000 {
+            // surrogate pairs at every lane position, between units of every UTF-8 length
+            let mut units: Vec<u16> = Vec::new();
+            for _ in 0..rng.below(120) {
+                match rng.below(5) {
+                    0 | 1 => {
+                        let cp = [0x1_0000, 0x1_F437, 0x1_FAF6, 0x10_FFFF, 0x2_0000][rng.below(5)];
+                        units.extend(char::from_u32(cp).unwrap().encode_utf16(&mut [0; 2]).iter());
+                    }
+                    2 => units.push([0x41, 0x7F, 0x00][rng.below(3)]),
+                    3 => units.push([0xE5, 0x7FF, 0x80][rng.below(3)]),
+                    _ => units.push([0x800, 0x20AC, 0xD7FF, 0xE000, 0xFFFF][rng.below(5)]),
+                }
+            }
+            if round % 2 == 0 && !units.is_empty() {
+                // a lone, reversed or doubled surrogate
+                let at = rng.below(units.len());
+                units[at] = [0xD800, 0xDBFF, 0xDC00, 0xDFFF][rng.below(4)];
+            }
+            let mut expected = String::new();
+            let mut expected_units = 0;
+            for ch in char::decode_utf16(units.iter().copied()) {
+                let Ok(ch) = ch else { break };
+                expected.push(ch);
+                expected_units += ch.len_utf16();
+            }
+            for big_endian in [false, true] {
+                let input = utf16_bytes(&units, big_endian);
+                let (consumed, out) =
+                    utf16_to_utf8_with::<V>(&input, big_endian, expected.len() * 2 + 64);
+                assert_eq!(out, expected.as_bytes(), "{name} {big_endian} {units:04X?}");
+                assert_eq!(consumed, expected_units * 2, "{name} {big_endian}");
+
+                let cap = rng.below(expected.len() + 1);
+                let (consumed, out) = utf16_to_utf8_with::<V>(&input, big_endian, cap);
+                let text = core::str::from_utf8(&out).expect("whole characters");
+                assert!(expected.starts_with(text), "{name} cap {cap}");
+                assert_eq!(
+                    consumed,
+                    text.encode_utf16().count() * 2,
+                    "{name} cap {cap}"
+                );
+            }
+        }
+    }
+    with_backends!(run);
+}
+
+/// The AVX-512 UTF-16 to UTF-8 transcoder, followed by the scalar code, and the dispatcher.
+#[cfg(all(target_arch = "x86_64", feature = "avx512bw"))]
+#[test]
+fn utf16_to_utf8_avx512() {
+    fn transcode(input: &[u8], big_endian: bool, cap: usize, dispatch: bool) -> (usize, Vec<u8>) {
+        let mut out = uninit(cap);
+        if dispatch {
+            let (consumed, written) = super::utf16_to_utf8(input, big_endian, &mut out);
+            return (consumed, init(&out, written));
+        }
+        let ptr = out.as_mut_ptr().cast::<u8>();
+        let (consumed, written) = unsafe {
+            super::utf16_avx512::utf16_to_utf8_avx512(input, big_endian, ptr, cap)
+        };
+        let (rest_consumed, rest_written, _) = unsafe {
+            super::utf16::utf16_to_utf8_scalar(
+                &input[consumed..],
+                big_endian,
+                ptr.add(written),
+                cap - written,
+                usize::MAX,
+            )
+        };
+        (consumed + rest_consumed, init(&out, written + rest_written))
+    }
+
+    if !super::utf16_avx512::has_avx512vbmi2() {
+        return;
+    }
+    let mut rng = Rng(0x5A1F_0512);
+    for round in 0..6_000 {
+        // runs of one kind of character, so that blocks of every kind are seen, as well as mixed blocks
+        let mut units: Vec<u16> = Vec::new();
+        for _ in 0..rng.below(24) {
+            let kind = rng.below(5);
+            for _ in 0..rng.below(40) {
+                match if rng.below(4) == 0 { rng.below(5) } else { kind } {
+                    0 | 1 => {
+                        let cp = [0x1_0000, 0x1_F437, 0x1_FAF6, 0x10_FFFF, 0x2_0000][rng.below(5)];
+                        units.extend(char::from_u32(cp).unwrap().encode_utf16(&mut [0; 2]).iter());
+                    }
+                    2 => units.push([0x41, 0x7F, 0x00][rng.below(3)]),
+                    3 => units.push([0xE5, 0x7FF, 0x80][rng.below(3)]),
+                    _ => units.push([0x800, 0x20AC, 0xD7FF, 0xE000, 0xFFFF][rng.below(5)]),
+                }
+            }
+        }
+        if round % 3 == 0 && !units.is_empty() {
+            // a lone, reversed or doubled surrogate
+            let at = rng.below(units.len());
+            units[at] = [0xD800, 0xDBFF, 0xDC00, 0xDFFF][rng.below(4)];
+        }
+        let mut expected = String::new();
+        let mut expected_units = 0;
+        for ch in char::decode_utf16(units.iter().copied()) {
+            let Ok(ch) = ch else { break };
+            expected.push(ch);
+            expected_units += ch.len_utf16();
+        }
+        for big_endian in [false, true] {
+            let input = utf16_bytes(&units, big_endian);
+            for dispatch in [false, true] {
+                let name = if dispatch { "dispatch" } else { "avx512" };
+                let (consumed, out) =
+                    transcode(&input, big_endian, expected.len() * 2 + 128, dispatch);
+                assert_eq!(out, expected.as_bytes(), "{name} {big_endian} {units:04X?}");
+                assert_eq!(consumed, expected_units * 2, "{name} {big_endian}");
+
+                let cap = rng.below(expected.len() + 1);
+                let (consumed, out) = transcode(&input, big_endian, cap, dispatch);
+                let text = core::str::from_utf8(&out).expect("whole characters");
+                assert!(expected.starts_with(text), "{name} cap {cap}");
+                assert_eq!(consumed, text.encode_utf16().count() * 2, "{name} cap {cap}");
+            }
+        }
+    }
+}
+
+#[test]
 fn utf8_to_utf16() {
     fn run<V: V128>(name: &str) {
         let mut rng = Rng(0xBEEF_CAFE);
@@ -577,6 +770,172 @@ fn utf8_to_utf16() {
                     "{name} cap {cap} out {}",
                     out.len()
                 );
+            }
+        }
+    }
+    with_backends!(run);
+}
+
+#[test]
+fn utf8_to_utf16_blocks() {
+    fn run<V: V128>(name: &str) {
+        let mut rng = Rng(0x0F0F_1616);
+        // long runs of one sequence length, to exercise the 64-byte ASCII groups and blocks
+        // with sequences of every length at every position, including those crossing blocks
+        const CHARS: [&[char]; 4] = [
+            &['a', ' ', '\0', '\x7F'],
+            &['å', '\u{80}', '\u{7FF}', 'Ω'],
+            &['€', '日', '\u{800}', '\u{FFFF}', '\u{D7FF}', '\u{E000}'],
+            &['🐷', '🫶', '\u{10000}', '\u{10FFFF}', '\u{1F600}'],
+        ];
+        for _ in 0..3_000 {
+            let mut text = String::new();
+            for _ in 0..rng.below(12) {
+                let set = CHARS[rng.below(CHARS.len())];
+                for _ in 0..rng.below(80) {
+                    // mostly the same kind, sometimes another one
+                    let set = if rng.below(8) == 0 {
+                        CHARS[rng.below(CHARS.len())]
+                    } else {
+                        set
+                    };
+                    text.push(set[rng.below(set.len())]);
+                }
+            }
+            let units: Vec<u16> = text.encode_utf16().collect();
+            for big_endian in [false, true] {
+                let expected = utf16_bytes(&units, big_endian);
+                let (consumed, out) =
+                    utf8_to_utf16_with::<V>(&text, big_endian, expected.len() + 64);
+                assert_eq!(out, expected, "{name} {big_endian} {text:?}");
+                assert_eq!(consumed, text.len(), "{name}");
+
+                let cap = rng.below(expected.len() + 1);
+                let (consumed, out) = utf8_to_utf16_with::<V>(&text, big_endian, cap);
+                assert!(text.is_char_boundary(consumed), "{name} cap {cap}");
+                assert_eq!(
+                    out,
+                    utf16_bytes(
+                        &text[..consumed].encode_utf16().collect::<Vec<_>>(),
+                        big_endian
+                    ),
+                    "{name} cap {cap}"
+                );
+                assert!(out.len() <= cap, "{name} cap {cap}");
+            }
+        }
+    }
+    with_backends!(run);
+}
+
+#[test]
+fn single_byte_encoding() {
+    fn run<V: V128>(name: &str) {
+        // the second window of 2-byte sequences (as Cyrillic) and of 3-byte sequences (as Thai)
+        run_with::<V>(name, 0x400);
+        run_with::<V>(name, 0xE00);
+    }
+    fn run_with<V: V128>(name: &str, second_window: u32) {
+        let mut rng = Rng(0x5EED_E4C0 ^ u64::from(second_window));
+        // most characters in two windows, a few in a third one and outside the BMP, some unmapped bytes,
+        // and a character of two bytes
+        let mut chars = ['\0'; 128];
+        for (i, ch) in chars.iter_mut().enumerate() {
+            *ch = match i % 8 {
+                0..=2 => char::from_u32(0x80 + i as u32).unwrap(),
+                3 | 4 => char::from_u32(second_window + i as u32).unwrap(),
+                5 => char::from_u32(0x2000 + i as u32).unwrap(),
+                6 if i % 3 == 0 => '\0',
+                _ => char::from_u32(0xF780 + i as u32).unwrap(),
+            };
+        }
+        chars[127] = chars[8];
+        chars[126] = '🐷';
+        let tables = super::SingleByteEncodeTables::new(&chars);
+        let encodable: Vec<char> = chars.iter().copied().filter(|&ch| ch != '\0').collect();
+        let reference = |ch: char| -> Option<u8> {
+            if ch.is_ascii() {
+                return Some(ch as u8);
+            }
+            chars
+                .iter()
+                .position(|&other| other == ch)
+                .map(|i| 0x80 | i as u8)
+        };
+        let find = |cp: u32| char::from_u32(cp).and_then(reference);
+        // the vectorized code only leaves characters that can not be encoded and those outside the BMP
+        let vectorized = |ch: char| reference(ch).is_some() && (ch as u32) < 0x1_0000;
+        for round in 0..6_000 {
+            let mut text = String::new();
+            let high_per_mille = [700, 300, 30, 0][round % 4];
+            for _ in 0..rng.below(300) {
+                if rng.below(1000) < high_per_mille {
+                    text.push(encodable[rng.below(encodable.len())]);
+                } else {
+                    text.push(char::from(rng.next() as u8 & 0x7F));
+                }
+            }
+            if round % 5 == 0 && !text.is_empty() {
+                // a character that can not be encoded
+                let at = text
+                    .char_indices()
+                    .nth(rng.below(text.chars().count()))
+                    .unwrap()
+                    .0;
+                text.insert(at, ['ж', '🫶', '\u{80}', '\u{FFFF}'][rng.below(4)]);
+            }
+            let mut expected = Vec::new();
+            for ch in text.chars() {
+                let Some(byte) = reference(ch) else { break };
+                expected.push(byte);
+            }
+            for cap in [text.len() + 64, rng.below(text.len() + 1)] {
+                let mut out = uninit(cap);
+                let (consumed, written) = unsafe {
+                    super::single_byte::encode_generic::<V>(
+                        &tables,
+                        text.as_bytes(),
+                        out.as_mut_ptr().cast::<u8>(),
+                        cap,
+                        &find,
+                    )
+                };
+                assert!(text.is_char_boundary(consumed), "{name} round {round}");
+                let prefix = &text[..consumed];
+                assert_eq!(written, prefix.chars().count(), "{name} round {round}");
+                assert_eq!(
+                    init(&out, written),
+                    expected[..written],
+                    "{name} round {round} {prefix:?}"
+                );
+                if round % 7 == 0 {
+                    // the dispatch gives the same result, or nothing without SIMD support
+                    let mut dispatched = uninit(cap);
+                    if let Some((dispatched_consumed, dispatched_written)) =
+                        super::encode_single_byte(&tables, &text, &mut dispatched, &find)
+                    {
+                        assert!(
+                            text.is_char_boundary(dispatched_consumed),
+                            "{name} dispatch"
+                        );
+                        assert_eq!(
+                            init(&dispatched, dispatched_written),
+                            expected[..dispatched_written],
+                            "{name} dispatch round {round}"
+                        );
+                    }
+                }
+                if cap > text.len() + 32 {
+                    // only stops within a block or two of the first character it leaves to the scalar code
+                    let stop = text[consumed..]
+                        .char_indices()
+                        .find(|&(_, ch)| !vectorized(ch))
+                        .map_or(text.len(), |(at, _)| consumed + at);
+                    assert!(
+                        stop - consumed < 32,
+                        "{name} round {round}: stopped at {consumed} before {stop}"
+                    );
+                }
             }
         }
     }

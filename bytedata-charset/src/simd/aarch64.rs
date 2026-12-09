@@ -1,10 +1,10 @@
 //! [`V128`] for little-endian aarch64 using NEON, which is part of the baseline of the architecture.
 
 use core::arch::aarch64::{
-    uint8x16_t, uint8x16x4_t, vaddv_u8, vaddvq_u16, vandq_u8, vandq_u16, vbicq_u8, vceqq_u8,
-    vceqq_u16, vcltq_u16, vcltzq_s8, vcombine_u8, vdupq_n_u8, vdupq_n_u16, veorq_u8, vextq_u8,
-    vget_high_u8, vget_low_u8, vld1q_u8, vld1q_u16, vmaxvq_u8, vmovn_u16, vorrq_u8, vqsubq_u8,
-    vqtbl1q_u8, vqtbl4q_u8, vqtbx4q_u8, vreinterpretq_s8_u8, vreinterpretq_u8_u16,
+    uint8x16_t, uint8x16x4_t, vaddq_u16, vaddv_u8, vaddvq_u16, vandq_u8, vandq_u16, vbicq_u8,
+    vceqq_u8, vceqq_u16, vcltq_u16, vcltzq_s8, vcombine_u8, vdupq_n_u8, vdupq_n_u16, veorq_u8,
+    vextq_u8, vget_high_u8, vget_low_u8, vld1q_u8, vld1q_u16, vmaxvq_u8, vmovn_u16, vorrq_u8,
+    vqsubq_u8, vqtbl1q_u8, vqtbl4q_u8, vqtbx4q_u8, vreinterpretq_s8_u8, vreinterpretq_u8_u16,
     vreinterpretq_u16_u8, vrev16q_u8, vshlq_n_u16, vshrq_n_u8, vshrq_n_u16, vst1q_u8, vsubq_u8,
     vzip1q_u8, vzip1q_u16, vzip2q_u8, vzip2q_u16,
 };
@@ -178,5 +178,9 @@ impl V128 for Neon {
     #[inline(always)]
     unsafe fn swap16(self) -> Self {
         Self(vrev16q_u8(self.0))
+    }
+    #[inline(always)]
+    unsafe fn add16(self, other: Self) -> Self {
+        Self::from_u16(vaddq_u16(self.u16(), other.u16()))
     }
 }
